@@ -839,31 +839,17 @@ class _CopilotScreenState extends State<CopilotScreen> {
           .eq('usuario_id', _userId)
           .maybeSingle();
 
-      if (data != null) {
-        if (!mounted) return;
+      // El plan lo crea el trigger on_auth_user_created al registrarse.
+      // La app solo lo lee; no puede crearlo ni modificarlo.
+      if (!mounted) return;
 
-        setState(() {
-          _planData = data;
-        });
-      } else {
-        final nuevoPlan = await supabase
-            .from('usuarios_planes')
-            .insert({
-              'usuario_id': _userId,
-              'plan_actual': 'free',
-              'sesiones_free_restantes': 5,
-              'minutos_bolsa_totales': 0,
-              'minutos_consumidos': 0,
-            })
-            .select()
-            .single();
-
-        if (!mounted) return;
-
-        setState(() {
-          _planData = nuevoPlan;
-        });
-      }
+      setState(() {
+        _planData = data;
+        _planError = data == null
+            ? 'No se encontró tu plan. Cierra sesión y vuelve a entrar; '
+                  'si continúa, contacta a soporte.'
+            : null;
+      });
     } catch (e) {
       if (!mounted) return;
 
@@ -1289,7 +1275,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
   bool _escuchando = false;
   bool _rotandoFragmento = false;
   bool _procesandoCola = false;
-  bool _primerEnvioDeSesion = true;
+  bool _sesionServidorActiva = false;
   bool _finalizando = false;
   bool _limiteAlcanzado = false;
   bool _vozActiva = false;
@@ -1309,6 +1295,8 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
 
   @override
   void dispose() {
+    // Respaldo por si la pantalla se cierra sin pasar por "Detener".
+    _finalizarSesionServidor();
     _relojSesion?.cancel();
     _amplitudeSubscription?.cancel();
     final recorder = _recorder;
@@ -1319,10 +1307,104 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
     super.dispose();
   }
 
+  // ----------------------------------------------------------
+  // SESIÓN EN EL SERVIDOR
+  // El servidor registra el inicio y el fin de la sesión y cobra
+  // el tiempo total (reloj). La app solo avisa cuándo empieza y
+  // cuándo termina.
+  // ----------------------------------------------------------
+
+  Future<Map<String, dynamic>> _llamarAccionSesion(String accion) async {
+    final token = Supabase.instance.client.auth.currentSession?.accessToken;
+    if (token == null) {
+      throw Exception('La sesión de usuario ha expirado.');
+    }
+
+    final response = await http
+        .post(
+          Uri.parse(kProcesarAudioUrl),
+          headers: {
+            'Content-Type': 'application/json',
+            'apikey': kSupabasePublishableKey,
+            'Authorization': 'Bearer $token',
+          },
+          body: jsonEncode({'accion': accion, 'usuario_id': _userId}),
+        )
+        .timeout(const Duration(seconds: 20));
+
+    dynamic decoded;
+    try {
+      decoded = response.body.isNotEmpty ? jsonDecode(response.body) : {};
+    } catch (_) {
+      decoded = {};
+    }
+    final body = decoded is Map
+        ? Map<String, dynamic>.from(decoded)
+        : <String, dynamic>{};
+
+    if (response.statusCode != 200) {
+      throw Exception(
+        'HTTP ${response.statusCode}: ${body['error'] ?? response.body}',
+      );
+    }
+    return body;
+  }
+
+  String _mensajeCodigo(String codigo) {
+    switch (codigo) {
+      case 'SIN_SALDO':
+        return 'Saldo agotado. Vuelve a configuración.';
+      case 'PLAN_VENCIDO':
+        return 'Tu plan venció. Vuelve a configuración.';
+      case 'LIMITE_SESION_FREE_20MIN':
+        return 'Sesión gratuita finalizada. Vuelve a configuración.';
+      case 'SIN_SESION':
+        return 'La sesión se cerró en el servidor. Vuelve a configuración.';
+      case 'PLAN_NO_ENCONTRADO':
+        return 'No se encontró tu plan. Vuelve a configuración.';
+      default:
+        return 'No se pudo continuar la sesión ($codigo).';
+    }
+  }
+
+  Future<void> _finalizarSesionServidor() async {
+    if (!_sesionServidorActiva) return;
+    _sesionServidorActiva = false;
+    try {
+      await _llamarAccionSesion('finalizar_sesion');
+    } catch (e) {
+      // Si falla, el tiempo ya cobrado queda registrado y la próxima
+      // sesión reemplaza a esta sin cobrar de más.
+      debugPrint('No se pudo cerrar la sesión en el servidor: $e');
+    }
+  }
+
   Future<void> _iniciarEscucha() async {
     if (_escuchando || _finalizando) return;
     if (_userId.isEmpty) {
       _mostrarMensaje('No hay una sesión de usuario autenticada.');
+      return;
+    }
+
+    // Registrar el inicio en el servidor antes de abrir el micrófono.
+    // Aquí se descuenta la sesión Free o se valida el saldo pagado.
+    if (mounted) setState(() => _estado = 'Iniciando sesión...');
+    try {
+      final inicio = await _llamarAccionSesion('iniciar_sesion');
+      final codigo = (inicio['codigo'] ?? '').toString();
+      if (codigo != 'OK') {
+        if (mounted) {
+          setState(() {
+            _limiteAlcanzado = true;
+            _estado = _mensajeCodigo(codigo);
+          });
+        }
+        return;
+      }
+      _sesionServidorActiva = true;
+    } catch (e) {
+      if (mounted) setState(() => _estado = 'No se pudo iniciar la sesión');
+      _mostrarMensaje('No se pudo iniciar la sesión: $e');
       return;
     }
 
@@ -1334,6 +1416,8 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
         _mostrarMensaje('Debes conceder permiso para usar el micrófono.');
         await recorder.dispose();
         _recorder = null;
+        await _finalizarSesionServidor();
+        if (mounted) setState(() => _estado = 'Listo para escuchar');
         return;
       }
 
@@ -1369,6 +1453,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
       _cronometroSesion.stop();
       await recorder.dispose();
       _recorder = null;
+      await _finalizarSesionServidor();
       _mostrarMensaje('Error al iniciar la grabación: $e');
     }
   }
@@ -1581,12 +1666,6 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
     final bytes = await File(ruta).readAsBytes();
     if (bytes.isEmpty) throw Exception('El fragmento de audio está vacío.');
 
-    final esNuevaSesion = _primerEnvioDeSesion;
-    // Solo el primer fragmento de la sesión debe solicitar el descuento Free.
-    // Se marca antes de esperar la respuesta para evitar descuentos duplicados
-    // si el servidor respondió pero la conexión se perdió después.
-    _primerEnvioDeSesion = false;
-
     final response = await http.post(
       Uri.parse(kProcesarAudioUrl),
       headers: {
@@ -1599,11 +1678,9 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
         'audio_base64': base64Encode(bytes),
         'mime_type': 'audio/mp4',
         'segundos_audio': double.parse(segundosAudio.toStringAsFixed(2)),
-        'segundos_sesion_acumulados': segundosSesion,
         'contexto': widget.contexto,
         'notas_usuario': widget.notas,
         'documentos_contexto': widget.documentosContexto,
-        'es_nueva_sesion': esNuevaSesion,
       }),
     );
 
@@ -1618,18 +1695,32 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
         : <String, dynamic>{};
     final codigo = (body['codigo'] ?? '').toString();
 
-    if (codigo == 'LIMITE_SESION_FREE_20MIN' || codigo == 'SIN_SALDO') {
+    const codigosFin = {
+      'LIMITE_SESION_FREE_20MIN',
+      'SIN_SALDO',
+      'PLAN_VENCIDO',
+      'SIN_SESION',
+      'PLAN_NO_ENCONTRADO',
+    };
+    if (codigosFin.contains(codigo)) {
+      // El servidor ya cerró la sesión: no hace falta finalizarla.
+      _sesionServidorActiva = false;
       _limiteAlcanzado = true;
       _escuchando = false;
       _relojSesion?.cancel();
       _cronometroSesion.stop();
-      if (mounted) {
-        setState(
-          () => _estado = codigo == 'SIN_SALDO'
-              ? 'Saldo agotado. Vuelve a configuración.'
-              : 'Sesión gratuita finalizada. Vuelve a configuración.',
-        );
+      await _amplitudeSubscription?.cancel();
+      _amplitudeSubscription = null;
+      final recorder = _recorder;
+      if (recorder != null && await recorder.isRecording()) {
+        final ruta = await recorder.stop();
+        if (ruta != null) {
+          final archivo = File(ruta);
+          if (await archivo.exists()) await archivo.delete();
+        }
       }
+      _colaAudio.clear();
+      if (mounted) setState(() => _estado = _mensajeCodigo(codigo));
       return;
     }
 
@@ -1712,6 +1803,10 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
     } catch (e) {
       _mostrarMensaje('La sesión se detuvo con una advertencia: $e');
     }
+
+    // Cerrar la sesión en el servidor cuando ya no quedan fragmentos:
+    // aquí se cobra el tiempo final de la sesión.
+    await _finalizarSesionServidor();
 
     if (!mounted) return;
     Navigator.of(context).pop(_limiteAlcanzado);
@@ -1805,6 +1900,17 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // El botón "atrás" de Android también debe detener y cerrar la sesión.
+    return PopScope(
+      canPop: !_escuchando && !_finalizando && !_sesionServidorActiva,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && !_finalizando) _detenerEscucha();
+      },
+      child: _construirPantalla(context),
+    );
+  }
+
+  Widget _construirPantalla(BuildContext context) {
     return Theme(
       data: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF0B1220),
