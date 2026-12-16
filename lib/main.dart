@@ -1,0 +1,2009 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:archive/archive.dart';
+import 'package:file_picker/file_picker.dart' as fp;
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
+import 'package:record/record.dart';
+import 'package:syncfusion_flutter_pdf/pdf.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:xml/xml.dart';
+
+const String kSupabaseUrl = 'https://igjpfyvkveljaqqldwii.supabase.co';
+
+const String kSupabasePublishableKey =
+    'sb_publishable_N-kRnMn29-lWBZ49_-T-AA_ugM5PstK';
+
+const String kProcesarAudioUrl =
+    'https://igjpfyvkveljaqqldwii.supabase.co/functions/v1/procesar-audio';
+
+const int kMaxCaracteresDocumentos = 1800;
+const int kMaxMbFree = 5;
+const int kMaxMbPago = 15;
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  await Supabase.initialize(
+    url: kSupabaseUrl,
+    publishableKey: kSupabasePublishableKey,
+  );
+
+  runApp(const LingoPilotApp());
+}
+
+// ============================================================
+// APLICACIÓN
+// ============================================================
+
+class LingoPilotApp extends StatelessWidget {
+  const LingoPilotApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final session = Supabase.instance.client.auth.currentSession;
+
+    return MaterialApp(
+      title: 'Pilot Lingo IA',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1565C0)),
+        useMaterial3: true,
+      ),
+      home: session == null ? const LoginScreen() : const CopilotScreen(),
+    );
+  }
+}
+
+// ============================================================
+// LOGIN Y REGISTRO
+// ============================================================
+
+class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
+
+  bool _isRegister = false;
+  bool _loading = false;
+  String? _errorMsg;
+
+  Future<void> _submit() async {
+    if (_emailController.text.trim().isEmpty ||
+        _passwordController.text.trim().isEmpty) {
+      setState(() {
+        _errorMsg = 'Completa el correo y la contraseña.';
+      });
+      return;
+    }
+
+    setState(() {
+      _loading = true;
+      _errorMsg = null;
+    });
+
+    try {
+      final auth = Supabase.instance.client.auth;
+
+      if (_isRegister) {
+        await auth.signUp(
+          email: _emailController.text.trim(),
+          password: _passwordController.text.trim(),
+          emailRedirectTo: 'com.pilotlingo.app://login-callback',
+        );
+
+        if (!mounted) return;
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Registro enviado. Revisa tu correo si requiere confirmación.',
+            ),
+          ),
+        );
+      } else {
+        final res = await auth.signInWithPassword(
+          email: _emailController.text.trim(),
+          password: _passwordController.text.trim(),
+        );
+
+        if (res.user != null && mounted) {
+          Navigator.of(context).pushReplacement(
+            MaterialPageRoute(builder: (_) => const CopilotScreen()),
+          );
+        }
+      }
+    } on AuthException catch (e) {
+      if (mounted) {
+        setState(() => _errorMsg = e.message);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _errorMsg = 'Error al autenticar: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _loading = false);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _emailController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Pilot Lingo IA — Acceso')),
+      body: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Asesoría experta en tiempo real para reuniones y entrevistas multilingües.',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
+            ),
+            const SizedBox(height: 20),
+            TextField(
+              controller: _emailController,
+              keyboardType: TextInputType.emailAddress,
+              decoration: const InputDecoration(
+                labelText: 'Correo electrónico',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _passwordController,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'Contraseña',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_errorMsg != null) ...[
+              const SizedBox(height: 12),
+              Text(_errorMsg!, style: const TextStyle(color: Colors.red)),
+            ],
+            const SizedBox(height: 16),
+            ElevatedButton(
+              onPressed: _loading ? null : _submit,
+              child: Text(
+                _loading
+                    ? 'Procesando...'
+                    : (_isRegister ? 'Crear cuenta' : 'Iniciar sesión'),
+              ),
+            ),
+            TextButton(
+              onPressed: _loading
+                  ? null
+                  : () {
+                      setState(() {
+                        _isRegister = !_isRegister;
+                        _errorMsg = null;
+                      });
+                    },
+              child: Text(
+                _isRegister
+                    ? '¿Ya tienes cuenta? Inicia sesión'
+                    : '¿No tienes cuenta? Regístrate',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================
+// MODELO DE DOCUMENTO LOCAL
+// ============================================================
+
+class DocumentoLocal {
+  final String id;
+  final String nombre;
+  final String ruta;
+  final String texto;
+  final int bytes;
+  bool activo;
+
+  DocumentoLocal({
+    required this.id,
+    required this.nombre,
+    required this.ruta,
+    required this.texto,
+    required this.bytes,
+    this.activo = true,
+  });
+
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'nombre': nombre,
+      'ruta': ruta,
+      'texto': texto,
+      'bytes': bytes,
+      'activo': activo,
+    };
+  }
+
+  factory DocumentoLocal.fromJson(Map<String, dynamic> json) {
+    return DocumentoLocal(
+      id: json['id'].toString(),
+      nombre: json['nombre'].toString(),
+      ruta: json['ruta'].toString(),
+      texto: json['texto'].toString(),
+      bytes: (json['bytes'] as num?)?.toInt() ?? 0,
+      activo: json['activo'] == true,
+    );
+  }
+}
+
+// ============================================================
+// PANTALLA DEL COPILOTO
+// ============================================================
+
+class CopilotScreen extends StatefulWidget {
+  const CopilotScreen({super.key});
+
+  @override
+  State<CopilotScreen> createState() => _CopilotScreenState();
+}
+
+class _CopilotScreenState extends State<CopilotScreen> {
+  final _contextos = const [
+    'Entrevista de trabajo',
+    'Negociación comercial',
+    'Reunión técnica',
+    'Llamada de ventas',
+    'Conversación general',
+  ];
+
+  String _contextoSeleccionado = 'Conversación general';
+
+  final _notasController = TextEditingController();
+
+  Map<String, dynamic>? _planData;
+  String? _planError;
+
+  bool _loadingPlan = true;
+  bool _loadingDocumentos = true;
+
+  final List<DocumentoLocal> _documentos = [];
+
+  bool _mostrarPanelPlanes = false;
+
+  // ----------------------------------------------------------
+  // INICIALIZACIÓN
+  // ----------------------------------------------------------
+
+  @override
+  void initState() {
+    super.initState();
+
+    _cargarPlanUsuario();
+    _cargarDocumentosLocales();
+  }
+
+  @override
+  void dispose() {
+    _notasController.dispose();
+    super.dispose();
+  }
+
+  String get _userId => Supabase.instance.client.auth.currentUser?.id ?? '';
+
+  bool get _esPlanPago =>
+      (_planData?['plan_actual'] ?? 'free').toString().toLowerCase() != 'free';
+
+  int get _maxDocsPermitidos => _esPlanPago ? 5 : 1;
+
+  int get _maxBytesDocumento =>
+      (_esPlanPago ? kMaxMbPago : kMaxMbFree) * 1024 * 1024;
+
+  int get _cantidadDocumentosActivos =>
+      _documentos.where((d) => d.activo).length;
+
+  // ----------------------------------------------------------
+  // ALMACENAMIENTO LOCAL PRIVADO
+  // ----------------------------------------------------------
+
+  Future<Directory> _directorioUsuario() async {
+    final base = await getApplicationSupportDirectory();
+
+    final directorio = Directory('${base.path}/PilotLingoIA/$_userId');
+
+    if (!await directorio.exists()) {
+      await directorio.create(recursive: true);
+    }
+
+    return directorio;
+  }
+
+  Future<Directory> _directorioArchivos() async {
+    final base = await _directorioUsuario();
+
+    final directorio = Directory('${base.path}/documentos');
+
+    if (!await directorio.exists()) {
+      await directorio.create(recursive: true);
+    }
+
+    return directorio;
+  }
+
+  Future<File> _archivoIndiceDocumentos() async {
+    final directorio = await _directorioUsuario();
+
+    return File('${directorio.path}/documentos.json');
+  }
+
+  Future<void> _guardarIndiceDocumentos() async {
+    final archivo = await _archivoIndiceDocumentos();
+
+    final contenido = jsonEncode(_documentos.map((d) => d.toJson()).toList());
+
+    await archivo.writeAsString(contenido, flush: true);
+  }
+
+  Future<void> _cargarDocumentosLocales() async {
+    if (_userId.isEmpty) {
+      if (mounted) {
+        setState(() => _loadingDocumentos = false);
+      }
+      return;
+    }
+
+    try {
+      final archivo = await _archivoIndiceDocumentos();
+
+      if (await archivo.exists()) {
+        final contenido = await archivo.readAsString();
+        final decoded = jsonDecode(contenido);
+
+        if (decoded is List) {
+          final documentosCargados = <DocumentoLocal>[];
+
+          for (final item in decoded) {
+            if (item is! Map) continue;
+
+            final documento = DocumentoLocal.fromJson(
+              Map<String, dynamic>.from(item),
+            );
+
+            if (await File(documento.ruta).exists()) {
+              documentosCargados.add(documento);
+            }
+          }
+
+          if (!mounted) return;
+
+          setState(() {
+            _documentos
+              ..clear()
+              ..addAll(documentosCargados);
+          });
+
+          await _guardarIndiceDocumentos();
+        }
+      }
+    } catch (e) {
+      debugPrint('Error cargando documentos locales: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _loadingDocumentos = false);
+      }
+    }
+  }
+
+  // ----------------------------------------------------------
+  // EXTRACCIÓN DE TEXTO
+  // ----------------------------------------------------------
+
+  String _limpiarTexto(String texto) {
+    return texto
+        .replaceAll('\u0000', '')
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n')
+        .replaceAll(RegExp(r'[ \t]+'), ' ')
+        .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+        .trim();
+  }
+
+  Future<String> _extraerTexto(String extension, Uint8List bytes) async {
+    switch (extension.toLowerCase()) {
+      case 'txt':
+      case 'md':
+        return _limpiarTexto(utf8.decode(bytes, allowMalformed: true));
+
+      case 'pdf':
+        final documentoPdf = PdfDocument(inputBytes: bytes);
+
+        try {
+          final texto = PdfTextExtractor(documentoPdf).extractText();
+
+          return _limpiarTexto(texto);
+        } finally {
+          documentoPdf.dispose();
+        }
+
+      case 'docx':
+        return _extraerTextoDocx(bytes);
+
+      default:
+        throw Exception('Formato de documento no compatible.');
+    }
+  }
+
+  String _extraerTextoDocx(Uint8List bytes) {
+    final archivoZip = ZipDecoder().decodeBytes(bytes);
+
+    final archivosXml = archivoZip.files.where(
+      (archivo) => archivo.name == 'word/document.xml',
+    );
+
+    if (archivosXml.isEmpty) {
+      throw Exception('No se encontró el contenido del documento Word.');
+    }
+
+    final contenido = archivosXml.first.content;
+
+    final xmlTexto = utf8.decode(contenido as List<int>, allowMalformed: true);
+
+    final xml = XmlDocument.parse(xmlTexto);
+
+    final parrafos = <String>[];
+
+    for (final parrafo in xml.findAllElements('w:p')) {
+      final fragmentos = <String>[];
+
+      for (final elemento in parrafo.descendants.whereType<XmlElement>()) {
+        if (elemento.name.local == 't') {
+          fragmentos.add(elemento.innerText);
+        }
+      }
+
+      final textoParrafo = fragmentos.join().trim();
+
+      if (textoParrafo.isNotEmpty) {
+        parrafos.add(textoParrafo);
+      }
+    }
+
+    return _limpiarTexto(parrafos.join('\n'));
+  }
+
+  // ----------------------------------------------------------
+  // ADJUNTAR DOCUMENTOS
+  // ----------------------------------------------------------
+
+  Future<void> _adjuntarDocumentoLocal() async {
+    if (_loadingDocumentos || _loadingPlan) {
+      return;
+    }
+
+    if (_userId.isEmpty) return;
+
+    if (_documentos.length >= _maxDocsPermitidos) {
+      _mostrarMensaje(
+        _esPlanPago ? 'Tu plan permite conservar hasta 5 documentos.' : 'El plan Free permite conservar 1 documento. Elimina el actual para agregar otro.',
+      );
+      return;
+    }
+
+    try {
+      // API compatible con file_picker 13.
+      final archivo = await fp.FilePicker.pickFile(
+        type: fp.FileType.custom,
+        allowedExtensions: ['txt', 'md', 'pdf', 'docx'],
+      );
+
+      if (archivo == null) return;
+
+      // Leer el tamaño usando la API actual.
+      final int? tamanoConocido = archivo.lengthSync();
+      final int tamano = tamanoConocido ?? (await archivo.length() ?? 0);
+
+      if (tamano <= 0) {
+        _mostrarMensaje('No se pudo determinar el tamaño del archivo.');
+        return;
+      }
+
+      if (tamano > _maxBytesDocumento) {
+        _mostrarMensaje(
+          'El archivo supera el límite de ${_esPlanPago ? 15 : 5} MB de tu plan.',
+        );
+        return;
+      }
+
+      final extension = archivo.extension?.toLowerCase() ?? '';
+
+      if (!['txt', 'md', 'pdf', 'docx'].contains(extension)) {
+        _mostrarMensaje('Formato de archivo no permitido.');
+        return;
+      }
+
+      final Uint8List bytes = await archivo.readAsBytes();
+
+      if (bytes.isEmpty) {
+        _mostrarMensaje('No se pudo leer el archivo seleccionado.');
+        return;
+      }
+
+      if (bytes.length > _maxBytesDocumento) {
+        _mostrarMensaje('El archivo supera el límite permitido.');
+        return;
+      }
+
+      _mostrarMensaje('Extrayendo texto del documento...');
+
+      final textoExtraido = await _extraerTexto(extension, bytes);
+
+      if (textoExtraido.trim().isEmpty) {
+        _mostrarMensaje(
+          extension == 'pdf'
+              ? 'No se encontró texto legible. Si el PDF es un escaneo de imágenes, necesita OCR.'
+              : 'No se encontró texto legible en el documento.',
+        );
+        return;
+      }
+
+      final directorio = await _directorioArchivos();
+
+      final id = DateTime.now().microsecondsSinceEpoch.toString();
+
+      final nombreSeguro = archivo.name.replaceAll(
+        RegExp(r'[^a-zA-Z0-9._-]'),
+        '_',
+      );
+
+      final nombreFinal = nombreSeguro.isEmpty
+          ? 'documento.$extension'
+          : nombreSeguro;
+
+      final ruta = '${directorio.path}/$id-$nombreFinal';
+
+      final archivoLocal = File(ruta);
+
+      await archivoLocal.writeAsBytes(bytes, flush: true);
+
+      final documento = DocumentoLocal(
+        id: id,
+        nombre: archivo.name,
+        ruta: ruta,
+        texto: textoExtraido,
+        bytes: bytes.length,
+        activo: true,
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        _documentos.add(documento);
+      });
+
+      await _guardarIndiceDocumentos();
+
+      _mostrarMensaje('Documento guardado en el teléfono correctamente.');
+    } catch (e) {
+      _mostrarMensaje('Error al adjuntar documento: $e');
+    }
+  }
+
+  // ----------------------------------------------------------
+  // ACTIVAR / DESACTIVAR DOCUMENTOS
+  // ----------------------------------------------------------
+
+  Future<void> _cambiarEstadoDocumento(
+    DocumentoLocal documento,
+    bool activo,
+  ) async {
+    if (activo && !documento.activo) {
+      if (_cantidadDocumentosActivos >= _maxDocsPermitidos) {
+        _mostrarMensaje(
+          'Tu plan permite activar hasta $_maxDocsPermitidos documentos.',
+        );
+        return;
+      }
+    }
+
+    setState(() {
+      documento.activo = activo;
+    });
+
+    await _guardarIndiceDocumentos();
+  }
+
+  // ----------------------------------------------------------
+  // ELIMINAR DOCUMENTOS
+  // ----------------------------------------------------------
+
+  Future<void> _eliminarDocumento(DocumentoLocal documento) async {
+    try {
+      final archivo = File(documento.ruta);
+
+      if (await archivo.exists()) {
+        await archivo.delete();
+      }
+
+      if (!mounted) return;
+
+      setState(() {
+        _documentos.removeWhere((d) => d.id == documento.id);
+      });
+
+      await _guardarIndiceDocumentos();
+
+      _mostrarMensaje('Documento eliminado del almacenamiento local.');
+    } catch (e) {
+      _mostrarMensaje('No se pudo eliminar el documento: $e');
+    }
+  }
+
+  // ----------------------------------------------------------
+  // COMPACTACIÓN LOCAL DE DOCUMENTOS
+  // ----------------------------------------------------------
+
+  String _construirDocumentosContexto() {
+    final activos = _documentos.where((d) => d.activo).toList();
+
+    if (activos.isEmpty) return '';
+
+    final candidatos = <Map<String, dynamic>>[];
+    final lineasUnicas = <String>{};
+
+    int orden = 0;
+
+    for (final documento in activos) {
+      final lineas = documento.texto
+          .split('\n')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+
+      for (final lineaOriginal in lineas) {
+        final linea = lineaOriginal.replaceAll(RegExp(r'\s+'), ' ');
+
+        if (linea.length < 3) continue;
+
+        // Evitar repetir exactamente la misma línea.
+        final clave = linea.toLowerCase();
+
+        if (!lineasUnicas.add(clave)) continue;
+
+        int prioridad = 1;
+
+        final esTitulo =
+            linea.length <= 100 &&
+            (linea == linea.toUpperCase() ||
+                RegExp(
+                  r'^(resumen|objetivo|experiencia|resultados|conclusiones|perfil|responsabilidades|requisitos|summary|experience|skills|results|conclusion|objective)\b',
+                  caseSensitive: false,
+                ).hasMatch(linea));
+
+        final esVineta = RegExp(r'^[-•*▪◦]|\d+[.)]\s').hasMatch(linea);
+
+        if (esTitulo) prioridad = 4;
+        if (esVineta) prioridad = 3;
+
+        if (orden < 3 && prioridad < 3) {
+          prioridad = 2;
+        }
+
+        candidatos.add({
+          'orden': orden,
+          'prioridad': prioridad,
+          'texto': linea,
+          'documento': documento.nombre,
+        });
+
+        orden++;
+      }
+    }
+
+    if (candidatos.isEmpty) return '';
+
+    // Priorizar títulos, viñetas y contenido inicial.
+    candidatos.sort((a, b) {
+      final comparacion = (b['prioridad'] as int).compareTo(
+        a['prioridad'] as int,
+      );
+
+      if (comparacion != 0) return comparacion;
+
+      return (a['orden'] as int).compareTo(b['orden'] as int);
+    });
+
+    final seleccionados = <Map<String, dynamic>>[];
+
+    int caracteresUsados = 0;
+
+    for (final candidato in candidatos) {
+      final nombre = candidato['documento'] as String;
+      final texto = candidato['texto'] as String;
+
+      final bloque = '[$nombre] $texto';
+      final costo = bloque.length + (seleccionados.isEmpty ? 0 : 1);
+
+      if (caracteresUsados + costo <= kMaxCaracteresDocumentos) {
+        seleccionados.add(candidato);
+        caracteresUsados += costo;
+        continue;
+      }
+
+      // Aprovechar el espacio restante con un truncamiento
+      // que procure terminar en una palabra completa.
+      final disponible =
+          kMaxCaracteresDocumentos -
+          caracteresUsados -
+          (seleccionados.isEmpty ? 0 : 1);
+
+      if (disponible >= 20) {
+        final prefijo = bloque.substring(0, disponible);
+
+        final ultimoEspacio = prefijo.lastIndexOf(' ');
+
+        final fragmento = ultimoEspacio > 10
+            ? prefijo.substring(0, ultimoEspacio)
+            : prefijo;
+
+        if (fragmento.isNotEmpty) {
+          seleccionados.add({...candidato, 'textoCompactado': fragmento});
+        }
+      }
+
+      break;
+    }
+
+    // Recuperar el orden original de lectura.
+    seleccionados.sort(
+      (a, b) => (a['orden'] as int).compareTo(b['orden'] as int),
+    );
+
+    final resultado = seleccionados
+        .map((candidato) {
+          final texto =
+              candidato['textoCompactado'] ??
+              '[${candidato['documento']}] ${candidato['texto']}';
+
+          if (candidato['textoCompactado'] != null) {
+            return texto;
+          }
+
+          return '[${candidato['documento']}] ${candidato['texto']}';
+        })
+        .join('\n');
+
+    if (resultado.length <= kMaxCaracteresDocumentos) {
+      return resultado;
+    }
+
+    return resultado.substring(0, kMaxCaracteresDocumentos);
+  }
+
+  // ----------------------------------------------------------
+  // MENSAJES
+  // ----------------------------------------------------------
+
+  void _mostrarMensaje(String mensaje) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(mensaje), duration: const Duration(seconds: 3)),
+    );
+  }
+
+  // ----------------------------------------------------------
+  // PLAN DEL USUARIO
+  // ----------------------------------------------------------
+
+  Future<void> _cargarPlanUsuario() async {
+    if (!mounted) return;
+
+    if (_userId.isEmpty) {
+      setState(() {
+        _loadingPlan = false;
+        _planError = 'No se encontró un usuario autenticado.';
+      });
+      return;
+    }
+
+    setState(() {
+      _loadingPlan = true;
+      _planError = null;
+    });
+
+    try {
+      final supabase = Supabase.instance.client;
+
+      final data = await supabase
+          .from('usuarios_planes')
+          .select()
+          .eq('usuario_id', _userId)
+          .maybeSingle();
+
+      if (data != null) {
+        if (!mounted) return;
+
+        setState(() {
+          _planData = data;
+        });
+      } else {
+        final nuevoPlan = await supabase
+            .from('usuarios_planes')
+            .insert({
+              'usuario_id': _userId,
+              'plan_actual': 'free',
+              'sesiones_free_restantes': 5,
+              'minutos_bolsa_totales': 0,
+              'minutos_consumidos': 0,
+            })
+            .select()
+            .single();
+
+        if (!mounted) return;
+
+        setState(() {
+          _planData = nuevoPlan;
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        _planData = null;
+        _planError = 'No se pudo cargar el plan: $e';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _loadingPlan = false);
+      }
+    }
+  }
+
+  // ----------------------------------------------------------
+  // TEXTO DE SALDO Y PLAN EN LA PANTALLA DE CONFIGURACIÓN
+  // ----------------------------------------------------------
+
+  String _textoBarraSaldo() {
+    if (_loadingPlan) return 'Cargando saldo...';
+    if (_planError != null) return _planError!;
+    if (_planData == null) return 'Plan no encontrado';
+
+    final planActual = (_planData!['plan_actual'] ?? 'free')
+        .toString()
+        .toLowerCase();
+
+    if (planActual == 'free') {
+      final sesiones =
+          (_planData!['sesiones_free_restantes'] as num?)?.toInt() ?? 0;
+
+      return 'Plan Free · Sesiones restantes: $sesiones/5 · '
+          'Duración por sesión: 20 minutos';
+    }
+
+    final totalMin =
+        (_planData!['minutos_bolsa_totales'] as num?)?.toDouble() ?? 0.0;
+    final usadosMin =
+        (_planData!['minutos_consumidos'] as num?)?.toDouble() ?? 0.0;
+    final restMin = (totalMin - usadosMin).clamp(0.0, totalMin);
+    final horas = (restMin / 60).toStringAsFixed(1);
+
+    return 'Plan ${planActual.toUpperCase()} · '
+        'Restante: $horas horas (${restMin.toStringAsFixed(0)} min)';
+  }
+
+  // ----------------------------------------------------------
+  // ABRIR COPILOTO EN VIVO
+  // ----------------------------------------------------------
+
+  Future<void> _abrirCopilotoEnVivo() async {
+    if (_loadingPlan || _loadingDocumentos || _planData == null) {
+      _mostrarMensaje('Espera a que se carguen tu plan y tus documentos.');
+      return;
+    }
+
+    final planActual = (_planData?['plan_actual'] ?? 'free')
+        .toString()
+        .toLowerCase();
+
+    final resultado = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => LiveCopilotScreen(
+          contexto: _contextoSeleccionado,
+          notas: _notasController.text.trim(),
+          documentosContexto: _construirDocumentosContexto(),
+          esPlanFree: planActual == 'free',
+        ),
+      ),
+    );
+
+    if (!mounted) return;
+
+    await _cargarPlanUsuario();
+
+    if (resultado == true && mounted) {
+      setState(() => _mostrarPanelPlanes = true);
+    }
+  }
+
+  // ----------------------------------------------------------
+  // PANEL DE PLANES
+  // ----------------------------------------------------------
+
+  Widget _buildPanelPlanes() {
+    final planes = [
+      'Premium Mensual (\$5.99/mes - 16 horas)',
+      'Premium Anual (\$39.99/año - 192 horas)',
+      'Super Premium Mensual (\$24.99/mes - 100 horas)',
+      'Super Premium Anual (1,200 horas)',
+    ];
+
+    return Card(
+      color: Colors.amber.shade50,
+      margin: const EdgeInsets.only(top: 16),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Límite alcanzado o sin saldo disponible',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 6),
+            const Text('Selecciona un plan para continuar:'),
+            const SizedBox(height: 12),
+            for (final label in planes) ...[
+              ElevatedButton(
+                onPressed: () {
+                  _mostrarMensaje('Seleccionaste: $label');
+                },
+                child: Text(label, textAlign: TextAlign.center),
+              ),
+              const SizedBox(height: 8),
+            ],
+            TextButton(
+              onPressed: () {
+                setState(() {
+                  _mostrarPanelPlanes = false;
+                });
+              },
+              child: const Text('Cerrar panel'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ----------------------------------------------------------
+  // PANEL DE DOCUMENTOS
+  // ----------------------------------------------------------
+
+  Widget _buildPanelDocumentos() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text(
+              'Documentos de contexto',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            Text(
+              '${_documentos.length}/$_maxDocsPermitidos',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 4),
+
+        Text(
+          'Máximo ${_esPlanPago ? 15 : 5} MB por archivo · '
+          'TXT, MD, PDF y DOCX',
+          style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
+        ),
+
+        const SizedBox(height: 8),
+
+        if (_loadingDocumentos) const LinearProgressIndicator(),
+
+        if (!_loadingDocumentos && _documentos.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.grey.shade100,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: const Text(
+              'Todavía no tienes documentos guardados. '
+              'Puedes adjuntarlos aquí y se conservarán en tu teléfono para futuras sesiones.',
+              style: TextStyle(fontSize: 13),
+            ),
+          ),
+
+        for (final documento in _documentos)
+          Card(
+            margin: const EdgeInsets.only(top: 8),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: Row(
+                children: [
+                  Checkbox(
+                    value: documento.activo,
+                    onChanged: (valor) {
+                      _cambiarEstadoDocumento(documento, valor ?? false);
+                    },
+                  ),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          documento.nombre,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          '${(documento.bytes / (1024 * 1024)).toStringAsFixed(2)} MB · '
+                          '${documento.texto.length} caracteres extraídos',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Colors.grey.shade600,
+                          ),
+                        ),
+                        Text(
+                          documento.activo
+                              ? 'Activo para esta sesión'
+                              : 'Guardado · No se enviará',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: documento.activo
+                                ? Colors.green.shade700
+                                : Colors.grey.shade600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Eliminar documento',
+                    icon: const Icon(Icons.delete_outline, color: Colors.red),
+                    onPressed: () {
+                      _eliminarDocumento(documento);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+        const SizedBox(height: 8),
+
+        OutlinedButton.icon(
+          onPressed: (_loadingDocumentos || _loadingPlan)
+              ? null
+              : _adjuntarDocumentoLocal,
+          icon: const Icon(Icons.attach_file),
+          label: const Text('Adjuntar nuevo documento'),
+        ),
+
+        const SizedBox(height: 4),
+
+        Text(
+          'Los documentos permanecen en el almacenamiento privado del teléfono.',
+          style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+        ),
+      ],
+    );
+  }
+
+  // ----------------------------------------------------------
+  // PANTALLA DE CONFIGURACIÓN (MODO CLARO)
+  // ----------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Pilot Lingo IA'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.logout),
+            tooltip: 'Cerrar sesión',
+            onPressed: () async {
+              await Supabase.instance.client.auth.signOut();
+              if (!context.mounted) return;
+              Navigator.of(context).pushAndRemoveUntil(
+                MaterialPageRoute(builder: (_) => const LoginScreen()),
+                (route) => false,
+              );
+            },
+          ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.blue.shade50,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.account_balance_wallet_outlined,
+                  color: Color(0xFF1565C0),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _textoBarraSaldo(),
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          DropdownButtonFormField<String>(
+            initialValue: _contextoSeleccionado,
+            decoration: const InputDecoration(
+              labelText: 'Contexto de la conversación',
+              border: OutlineInputBorder(),
+            ),
+            items: _contextos
+                .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                .toList(),
+            onChanged: (val) {
+              if (val != null) {
+                setState(() => _contextoSeleccionado = val);
+              }
+            },
+          ),
+          const SizedBox(height: 14),
+          TextField(
+            controller: _notasController,
+            minLines: 5,
+            maxLines: 7,
+            textAlignVertical: TextAlignVertical.top,
+            keyboardType: TextInputType.multiline,
+            decoration: const InputDecoration(
+              labelText: 'Notas para esta sesión (opcional)',
+              hintText:
+                  'Añade información que Pilot Lingo IA deba considerar...',
+              alignLabelWithHint: true,
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 18),
+          _buildPanelDocumentos(),
+          const SizedBox(height: 20),
+          SizedBox(
+            height: 52,
+            child: ElevatedButton.icon(
+              onPressed:
+                  (_loadingPlan || _loadingDocumentos || _planData == null)
+                  ? null
+                  : _abrirCopilotoEnVivo,
+              icon: const Icon(Icons.headset_mic),
+              label: const Text(
+                'Abrir copiloto en vivo',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            'Al entrar al copiloto podrás iniciar la escucha del micrófono. '
+            'Las intervenciones se enviarán automáticamente cuando detecte una pausa.',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 12, color: Colors.black54),
+          ),
+          if (_mostrarPanelPlanes) _buildPanelPlanes(),
+        ],
+      ),
+    );
+  }
+}
+
+// ============================================================
+// COPILOTO EN VIVO (MODO OSCURO + ESCUCHA AUTOMÁTICA)
+// ============================================================
+
+class LiveCopilotScreen extends StatefulWidget {
+  final String contexto;
+  final String notas;
+  final String documentosContexto;
+  final bool esPlanFree;
+
+  const LiveCopilotScreen({
+    super.key,
+    required this.contexto,
+    required this.notas,
+    required this.documentosContexto,
+    required this.esPlanFree,
+  });
+
+  @override
+  State<LiveCopilotScreen> createState() => _LiveCopilotScreenState();
+}
+
+class _FragmentoAudio {
+  final String ruta;
+  final double segundosAudio;
+  final int segundosSesion;
+  final bool contieneVoz;
+
+  const _FragmentoAudio({
+    required this.ruta,
+    required this.segundosAudio,
+    required this.segundosSesion,
+    required this.contieneVoz,
+  });
+}
+
+class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
+  // Umbrales dBFS: los valores de amplitud de record son negativos.
+  static const double _umbralInicioVozDbfs = -30.0;
+  static const double _umbralContinuidadVozDbfs = -37.0;
+  static const int _silencioParaEnviarMs = 1600;
+  static const int _duracionMinimaVozMs = 650;
+  static const int _duracionMaximaFragmentoSeg = 39;
+  static const int _duracionMaximaFreeSeg = 1200;
+
+  AudioRecorder? _recorder;
+  StreamSubscription<Amplitude>? _amplitudeSubscription;
+  Timer? _relojSesion;
+  final Stopwatch _cronometroSesion = Stopwatch();
+  final Queue<_FragmentoAudio> _colaAudio = Queue<_FragmentoAudio>();
+
+  DateTime? _inicioFragmento;
+  DateTime? _inicioVoz;
+  DateTime? _ultimaVoz;
+
+  bool _escuchando = false;
+  bool _rotandoFragmento = false;
+  bool _procesandoCola = false;
+  bool _primerEnvioDeSesion = true;
+  bool _finalizando = false;
+  bool _limiteAlcanzado = false;
+  bool _vozActiva = false;
+  int _muestrasVoz = 0;
+
+  int _segundosSesion = 0;
+  String _estado = 'Listo para escuchar';
+  String _idiomaDetectado = '';
+  String _resumenInterlocutor = '';
+  String _estrategia = '';
+  List<Map<String, String>> _lineasBilingues = [];
+
+  Future<void>? _procesoRotacion;
+  Future<void>? _procesoCola;
+
+  String get _userId => Supabase.instance.client.auth.currentUser?.id ?? '';
+
+  @override
+  void dispose() {
+    _relojSesion?.cancel();
+    _amplitudeSubscription?.cancel();
+    final recorder = _recorder;
+    if (recorder != null) {
+      recorder.dispose();
+    }
+    _cronometroSesion.stop();
+    super.dispose();
+  }
+
+  Future<void> _iniciarEscucha() async {
+    if (_escuchando || _finalizando) return;
+    if (_userId.isEmpty) {
+      _mostrarMensaje('No hay una sesión de usuario autenticada.');
+      return;
+    }
+
+    final recorder = AudioRecorder();
+    _recorder = recorder;
+    try {
+      final permiso = await recorder.hasPermission();
+      if (!permiso) {
+        _mostrarMensaje('Debes conceder permiso para usar el micrófono.');
+        await recorder.dispose();
+        _recorder = null;
+        return;
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _escuchando = true;
+        _limiteAlcanzado = false;
+        _finalizando = false;
+        _estado = 'Activando micrófono...';
+        _segundosSesion = 0;
+      });
+
+      _cronometroSesion
+        ..reset()
+        ..start();
+      _relojSesion = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted || !_escuchando) return;
+        final transcurridos = _cronometroSesion.elapsed.inSeconds;
+        setState(() => _segundosSesion = transcurridos);
+        if (widget.esPlanFree && transcurridos >= _duracionMaximaFreeSeg) {
+          _detenerEscucha(limite: true);
+        }
+      });
+      await _iniciarNuevoFragmento();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _escuchando = false;
+          _estado = 'No se pudo iniciar el micrófono';
+        });
+      }
+      _relojSesion?.cancel();
+      _cronometroSesion.stop();
+      await recorder.dispose();
+      _recorder = null;
+      _mostrarMensaje('Error al iniciar la grabación: $e');
+    }
+  }
+
+  Future<void> _iniciarNuevoFragmento() async {
+    final recorder = _recorder;
+    if (recorder == null || !_escuchando || !mounted) return;
+
+    final directorio = await getTemporaryDirectory();
+    final ruta =
+        '${directorio.path}/pilot_lingo_${DateTime.now().microsecondsSinceEpoch}.m4a';
+
+    _inicioFragmento = DateTime.now();
+    _inicioVoz = null;
+    _ultimaVoz = null;
+    _vozActiva = false;
+    _muestrasVoz = 0;
+
+    await recorder.start(
+      const RecordConfig(
+        encoder: AudioEncoder.aacLc,
+        bitRate: 64000,
+        sampleRate: 44100,
+        numChannels: 1,
+        autoGain: false,
+        echoCancel: true,
+        noiseSuppress: true,
+      ),
+      path: ruta,
+    );
+
+    await _amplitudeSubscription?.cancel();
+    _amplitudeSubscription = recorder
+        .onAmplitudeChanged(const Duration(milliseconds: 250))
+        .listen(_procesarAmplitud);
+
+    if (mounted && _escuchando) {
+      setState(() => _estado = 'Escuchando al interlocutor...');
+    }
+  }
+
+  void _procesarAmplitud(Amplitude amplitud) {
+    if (!_escuchando || _rotandoFragmento || _inicioFragmento == null) return;
+
+    final ahora = DateTime.now();
+    final nivel = amplitud.current;
+    final superaUmbral =
+        nivel >=
+        (_vozActiva ? _umbralContinuidadVozDbfs : _umbralInicioVozDbfs);
+
+    if (superaUmbral) {
+      _muestrasVoz++;
+      if (_muestrasVoz >= 2) {
+        _vozActiva = true;
+        _inicioVoz ??= ahora;
+        _ultimaVoz = ahora;
+        if (mounted && _estado != 'Interlocutor hablando...') {
+          setState(() => _estado = 'Interlocutor hablando...');
+        }
+      }
+    } else {
+      _muestrasVoz = 0;
+      final ultima = _ultimaVoz;
+      if (_vozActiva &&
+          ultima != null &&
+          ahora.difference(ultima).inMilliseconds >= _silencioParaEnviarMs) {
+        _solicitarRotacion();
+        return;
+      }
+    }
+
+    // Corte técnico: la conversación no termina; el audio se encola y
+    // se abre inmediatamente otro archivo para continuar escuchando.
+    if (ahora.difference(_inicioFragmento!).inSeconds >=
+        _duracionMaximaFragmentoSeg) {
+      _solicitarRotacion();
+    }
+  }
+
+  void _solicitarRotacion() {
+    if (!_escuchando || _rotandoFragmento) return;
+    _procesoRotacion = _rotarFragmento();
+  }
+
+  Future<void> _rotarFragmento() async {
+    if (_rotandoFragmento || !_escuchando) return;
+    _rotandoFragmento = true;
+    String? ruta;
+    try {
+      await _amplitudeSubscription?.cancel();
+      _amplitudeSubscription = null;
+      final recorder = _recorder;
+      if (recorder != null && await recorder.isRecording()) {
+        ruta = await recorder.stop();
+      }
+
+      final inicio = _inicioFragmento;
+      final inicioVoz = _inicioVoz;
+      final ultimaVoz = _ultimaVoz;
+      final duracionMs = inicio == null
+          ? 0
+          : DateTime.now().difference(inicio).inMilliseconds;
+      final duracionVozMs = inicioVoz == null || ultimaVoz == null
+          ? 0
+          : ultimaVoz.difference(inicioVoz).inMilliseconds;
+      final contieneVoz =
+          _vozActiva &&
+          inicioVoz != null &&
+          duracionVozMs >= _duracionMinimaVozMs &&
+          duracionMs >= _duracionMinimaVozMs;
+
+      if (ruta != null && contieneVoz && await File(ruta).exists()) {
+        _colaAudio.add(
+          _FragmentoAudio(
+            ruta: ruta,
+            segundosAudio: duracionMs / 1000.0,
+            segundosSesion: _cronometroSesion.elapsed.inSeconds,
+            contieneVoz: true,
+          ),
+        );
+        _iniciarProcesamientoCola();
+      } else if (ruta != null) {
+        final f = File(ruta);
+        if (await f.exists()) await f.delete();
+      }
+
+      if (_escuchando && mounted && !_limiteAlcanzado) {
+        await _iniciarNuevoFragmento();
+      }
+    } catch (e) {
+      _mostrarMensaje('No se pudo continuar la captura de audio: $e');
+      if (mounted) {
+        setState(() {
+          _escuchando = false;
+          _estado = 'Escucha interrumpida';
+        });
+      }
+    } finally {
+      _rotandoFragmento = false;
+      if (!_escuchando) _iniciarProcesamientoCola();
+    }
+  }
+
+  void _iniciarProcesamientoCola() {
+    if (_procesandoCola || _colaAudio.isEmpty) return;
+    _procesoCola = _procesarCola();
+  }
+
+  Future<void> _procesarCola() async {
+    if (_procesandoCola) return;
+    _procesandoCola = true;
+    try {
+      while (_colaAudio.isNotEmpty) {
+        final fragmento = _colaAudio.removeFirst();
+        try {
+          if (mounted && !_escuchando) {
+            setState(() => _estado = 'Procesando audio pendiente...');
+          }
+          await _enviarAudio(
+            fragmento.ruta,
+            fragmento.segundosAudio,
+            fragmento.segundosSesion,
+          );
+          final archivo = File(fragmento.ruta);
+          if (await archivo.exists()) await archivo.delete();
+        } catch (e) {
+          // Copiar a almacenamiento persistente: los temporales del sistema
+          // pueden limpiarse automáticamente y no deben ser el único respaldo.
+          try {
+            final base = await getApplicationSupportDirectory();
+            final pendientes = Directory(
+              '${base.path}/PilotLingoIA/$_userId/audio_pendiente',
+            );
+            if (!await pendientes.exists()) {
+              await pendientes.create(recursive: true);
+            }
+            final nombre = fragmento.ruta.split(Platform.pathSeparator).last;
+            final respaldo = await File(fragmento.ruta)
+                .copy('${pendientes.path}/$nombre');
+            _mostrarMensaje(
+              'No se pudo enviar el fragmento. Audio guardado para recuperación en: ${respaldo.path}',
+            );
+          } catch (errorRespaldo) {
+            _mostrarMensaje(
+              'Falló el envío y no se pudo respaldar el audio: $e / $errorRespaldo',
+            );
+          }
+        }
+      }
+    } finally {
+      _procesandoCola = false;
+      if (_colaAudio.isNotEmpty) _iniciarProcesamientoCola();
+      if (!_escuchando && mounted && !_finalizando) {
+        setState(() => _estado = 'Escucha detenida');
+      }
+    }
+  }
+
+  Future<void> _enviarAudio(
+    String ruta,
+    double segundosAudio,
+    int segundosSesion,
+  ) async {
+    final token = Supabase.instance.client.auth.currentSession?.accessToken;
+    if (token == null) {
+      _mostrarMensaje('La sesión de usuario ha expirado.');
+      throw Exception('Sesión de usuario expirada.');
+    }
+
+    final bytes = await File(ruta).readAsBytes();
+    if (bytes.isEmpty) throw Exception('El fragmento de audio está vacío.');
+
+    final esNuevaSesion = _primerEnvioDeSesion;
+    // Solo el primer fragmento de la sesión debe solicitar el descuento Free.
+    // Se marca antes de esperar la respuesta para evitar descuentos duplicados
+    // si el servidor respondió pero la conexión se perdió después.
+    _primerEnvioDeSesion = false;
+
+    final response = await http.post(
+      Uri.parse(kProcesarAudioUrl),
+      headers: {
+        'Content-Type': 'application/json',
+        'apikey': kSupabasePublishableKey,
+        'Authorization': 'Bearer $token',
+      },
+      body: jsonEncode({
+        'usuario_id': _userId,
+        'audio_base64': base64Encode(bytes),
+        'mime_type': 'audio/mp4',
+        'segundos_audio': double.parse(segundosAudio.toStringAsFixed(2)),
+        'segundos_sesion_acumulados': segundosSesion,
+        'contexto': widget.contexto,
+        'notas_usuario': widget.notas,
+        'documentos_contexto': widget.documentosContexto,
+        'es_nueva_sesion': esNuevaSesion,
+      }),
+    );
+
+    dynamic decoded;
+    try {
+      decoded = response.body.isNotEmpty ? jsonDecode(response.body) : {};
+    } catch (_) {
+      decoded = {};
+    }
+    final body = decoded is Map
+        ? Map<String, dynamic>.from(decoded)
+        : <String, dynamic>{};
+    final codigo = (body['codigo'] ?? '').toString();
+
+    if (codigo == 'LIMITE_SESION_FREE_20MIN' || codigo == 'SIN_SALDO') {
+      _limiteAlcanzado = true;
+      _escuchando = false;
+      _relojSesion?.cancel();
+      _cronometroSesion.stop();
+      if (mounted) {
+        setState(
+          () => _estado = codigo == 'SIN_SALDO'
+              ? 'Saldo agotado. Vuelve a configuración.'
+              : 'Sesión gratuita finalizada. Vuelve a configuración.',
+        );
+      }
+      return;
+    }
+
+    if (response.statusCode != 200) {
+      _mostrarMensaje(
+        'Error ${response.statusCode}: ${body['error'] ?? response.body}',
+      );
+      if (mounted) setState(() => _estado = 'Error al procesar un fragmento.');
+      throw Exception(
+        'HTTP ${response.statusCode}: ${body['error'] ?? response.body}',
+      );
+    }
+
+    final lineas = <Map<String, String>>[];
+    final rawLineas = body['respuesta_bilingue_lineas'];
+    if (rawLineas is List) {
+      for (final item in rawLineas) {
+        if (item is Map) {
+          lineas.add({
+            'respuesta':
+                (item['linea_respuesta'] ?? item['linea_ingles_sencillo'] ?? '')
+                    .toString(),
+            'espanol': (item['traduccion_linea_es'] ?? '').toString(),
+          });
+        }
+      }
+    }
+
+    if (mounted && body['es_accionable'] == true) {
+      setState(() {
+        _idiomaDetectado = (body['idioma_detectado'] ?? '').toString();
+        _resumenInterlocutor = (body['resumen_interlocutor_es'] ?? '')
+            .toString();
+        _estrategia = (body['estrategia_es'] ?? '').toString();
+        _lineasBilingues = lineas;
+        _estado = _escuchando
+            ? 'Respuesta lista. Continúo escuchando...'
+            : 'Intervención analizada.';
+      });
+    } else if (mounted && !_escuchando) {
+      setState(() => _estado = 'Audio recibido.');
+    }
+  }
+
+  Future<void> _detenerEscucha({bool limite = false}) async {
+    if (_finalizando) return;
+    _finalizando = true;
+    _limiteAlcanzado = _limiteAlcanzado || limite;
+    if (mounted) {
+      setState(() {
+        _escuchando = false;
+        _estado = 'Finalizando captura y procesando cola...';
+      });
+    }
+    _relojSesion?.cancel();
+    _cronometroSesion.stop();
+
+    try {
+      // Esperar una rotación que ya estuviera en curso antes de cerrar el micrófono.
+      await _procesoRotacion;
+      // Detener y guardar el último fragmento antes de vaciar la cola.
+      if (_recorder != null && await _recorder!.isRecording()) {
+        await _rotarFragmentoFinal();
+      }
+      await _amplitudeSubscription?.cancel();
+      _amplitudeSubscription = null;
+      _iniciarProcesamientoCola();
+      // Esperar directamente el proceso de cola para cerrar la sesión
+      // solo cuando todos los fragmentos pendientes hayan terminado.
+      while (_procesoCola != null) {
+        final procesoPendiente = _procesoCola;
+        if (procesoPendiente == null) break;
+        await procesoPendiente;
+        if (_colaAudio.isEmpty && !_procesandoCola) break;
+        _iniciarProcesamientoCola();
+      }
+      final recorder = _recorder;
+      _recorder = null;
+      if (recorder != null) await recorder.dispose();
+    } catch (e) {
+      _mostrarMensaje('La sesión se detuvo con una advertencia: $e');
+    }
+
+    if (!mounted) return;
+    Navigator.of(context).pop(_limiteAlcanzado);
+  }
+
+  Future<void> _rotarFragmentoFinal() async {
+    await _amplitudeSubscription?.cancel();
+    _amplitudeSubscription = null;
+    final recorder = _recorder;
+    final ruta = recorder == null ? null : await recorder.stop();
+    final inicio = _inicioFragmento;
+    final inicioVoz = _inicioVoz;
+    final ultimaVoz = _ultimaVoz;
+    final duracionMs = inicio == null
+        ? 0
+        : DateTime.now().difference(inicio).inMilliseconds;
+    final duracionVozMs = inicioVoz == null || ultimaVoz == null
+        ? 0
+        : ultimaVoz.difference(inicioVoz).inMilliseconds;
+    if (ruta != null &&
+        _vozActiva &&
+        inicioVoz != null &&
+        duracionVozMs >= _duracionMinimaVozMs &&
+        duracionMs >= _duracionMinimaVozMs &&
+        await File(ruta).exists()) {
+      _colaAudio.add(
+        _FragmentoAudio(
+          ruta: ruta,
+          segundosAudio: duracionMs / 1000.0,
+          segundosSesion: _cronometroSesion.elapsed.inSeconds,
+          contieneVoz: true,
+        ),
+      );
+    } else if (ruta != null) {
+      final archivo = File(ruta);
+      if (await archivo.exists()) await archivo.delete();
+    }
+  }
+
+  String _formatearTiempo(int segundos) {
+    final minutos = (segundos ~/ 60).toString().padLeft(2, '0');
+    final resto = (segundos % 60).toString().padLeft(2, '0');
+    return '$minutos:$resto';
+  }
+
+  void _mostrarMensaje(String mensaje) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(mensaje)));
+  }
+
+  Widget _tarjetaOscura({
+    required String titulo,
+    required Widget contenido,
+    IconData? icono,
+  }) {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1B2638),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF33445F)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              if (icono != null) ...[
+                Icon(icono, color: const Color(0xFF80CBC4), size: 19),
+                const SizedBox(width: 8),
+              ],
+              Text(
+                titulo,
+                style: const TextStyle(
+                  color: Color(0xFFB8C7DC),
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 9),
+          contenido,
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Theme(
+      data: ThemeData.dark().copyWith(
+        scaffoldBackgroundColor: const Color(0xFF0B1220),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: Color(0xFF111C2D),
+          foregroundColor: Colors.white,
+          elevation: 0,
+        ),
+        colorScheme: const ColorScheme.dark(
+          primary: Color(0xFF80CBC4),
+          secondary: Color(0xFF80CBC4),
+          surface: Color(0xFF1B2638),
+        ),
+      ),
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Pilot Lingo IA · Copiloto en vivo'),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: _finalizando ? null : () => _detenerEscucha(),
+          ),
+        ),
+        body: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF15243A),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Column(
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          _escuchando ? Icons.graphic_eq : Icons.mic_none,
+                          color: _escuchando
+                              ? const Color(0xFF80CBC4)
+                              : Colors.white70,
+                          size: 25,
+                        ),
+                        const SizedBox(width: 9),
+                        Flexible(
+                          child: Text(
+                            _estado,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      _formatearTiempo(_segundosSesion),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 34,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 2,
+                      ),
+                    ),
+                    if (widget.esPlanFree)
+                      const Text(
+                        'Límite de esta sesión: 20:00',
+                        style: TextStyle(color: Colors.white60, fontSize: 12),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              if (!_escuchando)
+                SizedBox(
+                  height: 52,
+                  child: ElevatedButton.icon(
+                    onPressed: _finalizando
+                        ? null
+                        : (_limiteAlcanzado
+                              ? () => Navigator.of(context).pop(true)
+                              : _iniciarEscucha),
+                    icon: Icon(
+                      _finalizando
+                          ? Icons.hourglass_top
+                          : (_limiteAlcanzado ? Icons.arrow_back : Icons.mic),
+                    ),
+                    label: Text(
+                      _finalizando
+                          ? 'Finalizando...'
+                          : (_limiteAlcanzado
+                                ? 'Volver a configuración'
+                                : 'Iniciar escucha'),
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                )
+              else
+                SizedBox(
+                  height: 52,
+                  child: OutlinedButton.icon(
+                    onPressed: () => _detenerEscucha(),
+                    icon: const Icon(Icons.stop_circle_outlined),
+                    label: const Text(
+                      'Detener sesión',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Color(0xFFEF9A9A)),
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 14),
+              _tarjetaOscura(
+                titulo: 'IDIOMA DETECTADO AUTOMÁTICAMENTE',
+                icono: Icons.language,
+                contenido: Text(
+                  _idiomaDetectado.isEmpty
+                      ? 'Aún no se ha detectado un idioma.'
+                      : _idiomaDetectado,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (_resumenInterlocutor.isNotEmpty)
+                _tarjetaOscura(
+                  titulo: 'RESUMEN DEL INTERLOCUTOR',
+                  icono: Icons.forum_outlined,
+                  contenido: Text(
+                    _resumenInterlocutor,
+                    style: const TextStyle(color: Colors.white, fontSize: 15),
+                  ),
+                ),
+              if (_estrategia.isNotEmpty)
+                _tarjetaOscura(
+                  titulo: 'ESTRATEGIA SUGERIDA',
+                  icono: Icons.lightbulb_outline,
+                  contenido: Text(
+                    _estrategia,
+                    style: const TextStyle(
+                      color: Color(0xFFFFE0A3),
+                      fontSize: 15,
+                    ),
+                  ),
+                ),
+              if (_lineasBilingues.isNotEmpty)
+                _tarjetaOscura(
+                  titulo:
+                      'RESPUESTA SUGERIDA · ${_idiomaDetectado.toUpperCase()}',
+                  icono: Icons.translate,
+                  contenido: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (int i = 0; i < _lineasBilingues.length; i++) ...[
+                        if (i > 0)
+                          const Divider(color: Color(0xFF33445F), height: 22),
+                        Text(
+                          _lineasBilingues[i]['respuesta'] ?? '',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          _lineasBilingues[i]['espanol'] ?? '',
+                          style: const TextStyle(
+                            color: Color(0xFF9FB1C8),
+                            fontSize: 14,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              const SizedBox(height: 8),
+              const Text(
+                'La escucha continúa mientras Gemini procesa los fragmentos. Cada corte técnico es de hasta 39 segundos; el final de una intervención se detecta por una pausa.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white54, fontSize: 11),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
