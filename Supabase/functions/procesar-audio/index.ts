@@ -10,13 +10,19 @@ const corsHeaders = {
 
 const TIMEOUT_SUPABASE = 10000
 const TIMEOUT_GEMINI = 35000
-const MAX_SEGUNDOS_SESION_FREE = 1200
 const MAX_CARACTERES_DOCUMENTOS = 1800
 
 const MODELO_PRINCIPAL = "gemini-3.8-flash"
 const MODELO_RESPALDO = "gemini-3.1-flash-lite"
 
 const ERRORES_RECUPERABLES = [429, 500, 502, 503, 504]
+
+function responderJson(cuerpo: unknown, status: number): Response {
+  return new Response(JSON.stringify(cuerpo), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" }
+  })
+}
 
 async function fetchConTimeout(
   input: RequestInfo | URL,
@@ -94,17 +100,20 @@ serve(async (req) => {
     const body = await req.json()
 
     const {
+      accion,
       usuario_id,
       audio_base64,
       mime_type,
       segundos_audio,
-      segundos_sesion_acumulados,
       contexto,
       notas_usuario,
       documentos_contexto,
-      texto_prueba,
-      es_nueva_sesion
+      texto_prueba
     } = body
+
+    // accion: "iniciar_sesion" | "finalizar_sesion" | "procesar" (por defecto)
+    const accionSolicitada =
+      typeof accion === "string" && accion ? accion : "procesar"
 
     etapa = "Validación de documentos"
 
@@ -151,18 +160,6 @@ serve(async (req) => {
       )
     }
 
-    if (!audio_base64 && !texto_prueba) {
-      return new Response(
-        JSON.stringify({
-          error: "No se recibió audio ni texto de prueba"
-        }),
-        {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" }
-        }
-      )
-    }
-
     const supabase = createClient(
       supabaseUrl,
       supabaseKey,
@@ -201,6 +198,63 @@ serve(async (req) => {
       )
     }
 
+    // ----------------------------------------------------------
+    // Iniciar y finalizar sesión: el servidor registra el reloj.
+    // ----------------------------------------------------------
+
+    if (accionSolicitada === "iniciar_sesion") {
+      etapa = "Inicio de sesión"
+
+      const { data, error } = await supabase.rpc("iniciar_sesion_copiloto", {
+        p_usuario_id: usuario_id
+      })
+
+      if (error) {
+        console.error("[ERROR INICIAR SESION]", error)
+
+        return responderJson(
+          { error: "No se pudo iniciar la sesión", codigo: "ERROR_INICIAR_SESION" },
+          500
+        )
+      }
+
+      return responderJson(data, 200)
+    }
+
+    if (accionSolicitada === "finalizar_sesion") {
+      etapa = "Cierre de sesión"
+
+      const { data, error } = await supabase.rpc("cobrar_tiempo_sesion", {
+        p_usuario_id: usuario_id,
+        p_finalizar: true
+      })
+
+      if (error) {
+        console.error("[ERROR FINALIZAR SESION]", error)
+
+        return responderJson(
+          { error: "No se pudo cerrar la sesión", codigo: "ERROR_FINALIZAR_SESION" },
+          500
+        )
+      }
+
+      return responderJson(data, 200)
+    }
+
+    if (accionSolicitada !== "procesar") {
+      return responderJson(
+        { error: "Acción no válida", codigo: "ACCION_INVALIDA" },
+        400
+      )
+    }
+
+    if (!audio_base64 && !texto_prueba) {
+      return responderJson(
+        { error: "No se recibió audio ni texto de prueba" },
+        400
+      )
+    }
+
     const segundosAudioNumericos = Number(segundos_audio ?? 0)
 
     if (
@@ -218,85 +272,32 @@ serve(async (req) => {
       )
     }
 
-    etapa = "Consulta de saldo en usuarios_planes"
+    // ----------------------------------------------------------
+    // Cobro por tiempo total de sesión (reloj), antes de llamar a
+    // Gemini. La función SQL valida saldo, vencimiento y el límite
+    // de 20 minutos del plan Free con la hora del servidor.
+    // ----------------------------------------------------------
 
-    const { data: planData, error: planError } = await supabase
-      .from("usuarios_planes")
-      .select("*")
-      .eq("usuario_id", usuario_id)
-      .single()
+    etapa = "Cobro de tiempo de sesión"
 
-    if (planError || !planData) {
-      console.error("[ERROR PLAN]", planError)
+    const { data: cobro, error: cobroError } = await supabase.rpc(
+      "cobrar_tiempo_sesion",
+      { p_usuario_id: usuario_id, p_finalizar: false }
+    )
 
-      return new Response(
-        JSON.stringify({
-          error: "Usuario no encontrado en usuarios_planes",
-          detalle_error: planError?.message
-        }),
-        {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" }
-        }
+    if (cobroError || !cobro) {
+      console.error("[ERROR COBRO]", cobroError)
+
+      return responderJson(
+        { error: "No se pudo registrar el tiempo de la sesión", codigo: "ERROR_COBRO" },
+        500
       )
     }
 
-    const esFree = planData.plan_actual === "free"
-
-    const sinSaldoFree =
-      esFree && (planData.sesiones_free_restantes ?? 0) <= 0
-
-    const minutosConsumidosActuales = Number(
-      planData.minutos_consumidos ?? 0
-    )
-    const minutosTotalesDisponibles = Number(
-      planData.minutos_bolsa_totales ?? 0
-    )
-
-    const minutosAgregarAudio = audio_base64
-      ? Number((segundosAudioNumericos / 60).toFixed(2))
-      : 0
-
-    const sinSaldoPago =
-      !esFree &&
-      (
-        minutosConsumidosActuales >= minutosTotalesDisponibles ||
-        minutosConsumidosActuales + minutosAgregarAudio >
-          minutosTotalesDisponibles + 0.0000001
-      )
-
-    if (sinSaldoFree || sinSaldoPago) {
-      return new Response(
-        JSON.stringify({
-          codigo: "SIN_SALDO",
-          mensaje: "Bolsa agotada. Redirigir a Planes."
-        }),
-        {
-          status: 200,
-          headers: { ...corsHeaders, "Content-Type": "application/json" }
-        }
-      )
-    }
-
-    const segundosAcumuladosFree = Number(
-      segundos_sesion_acumulados ?? segundos_audio ?? 0
-    )
-
-    if (
-      esFree &&
-      es_nueva_sesion !== true &&
-      segundosAcumuladosFree >= MAX_SEGUNDOS_SESION_FREE
-    ) {
-      return new Response(
-        JSON.stringify({
-          codigo: "LIMITE_SESION_FREE_20MIN",
-          mensaje: "Alcanzaste el límite de 20 minutos de tu sesión gratuita."
-        }),
-        {
-          status: 200,
-          headers: { ...corsHeaders, "Content-Type": "application/json" }
-        }
-      )
+    if (cobro.codigo !== "OK") {
+      // SIN_SALDO, PLAN_VENCIDO, LIMITE_SESION_FREE_20MIN,
+      // SIN_SESION o PLAN_NO_ENCONTRADO: la app detiene la escucha.
+      return responderJson(cobro, 200)
     }
 
     etapa = "Preparación del prompt"
@@ -567,68 +568,14 @@ IMPORTANTE:
 
     respuestaJson.respuesta_bilingue_lineas = lineas
 
-    etapa = "Descuento de minutos"
-
-    if (!esFree && minutosAgregarAudio > 0) {
-      // minutos_consumidos es numeric(10,2): acumular el tiempo real,
-      // sin redondear cada intervención al minuto completo.
-      const minutosNuevos = Number(
-        (minutosConsumidosActuales + minutosAgregarAudio).toFixed(2)
-      )
-
-      const { error: descuentoError } = await supabase
-        .from("usuarios_planes")
-        .update({
-          minutos_consumidos: minutosNuevos
-        })
-        .eq("usuario_id", usuario_id)
-
-      if (descuentoError) {
-        return new Response(
-          JSON.stringify({
-            error: "La respuesta se generó, pero no se pudo actualizar el consumo",
-            detalle: descuentoError.message
-          }),
-          {
-            status: 500,
-            headers: { ...corsHeaders, "Content-Type": "application/json" }
-          }
-        )
-      }
-    } else if (esFree && es_nueva_sesion === true) {
-      const sesionesRestantesActuales = Number(
-        planData.sesiones_free_restantes ?? 0
-      )
-
-      const nuevasSesiones = Math.max(0, sesionesRestantesActuales - 1)
-
-      const { error: descuentoFreeError } = await supabase
-        .from("usuarios_planes")
-        .update({
-          sesiones_free_restantes: nuevasSesiones
-        })
-        .eq("usuario_id", usuario_id)
-
-      if (descuentoFreeError) {
-        return new Response(
-          JSON.stringify({
-            error: "No se pudo actualizar el consumo de sesiones gratuitas",
-            detalle: descuentoFreeError.message
-          }),
-          {
-            status: 500,
-            headers: { ...corsHeaders, "Content-Type": "application/json" }
-          }
-        )
-      }
-    }
-
     console.log(
       "[FINALIZADO] Procesamiento exitoso. Modelo:",
       modeloUtilizado,
       "Idioma:",
       respuestaJson.idioma_detectado ?? "No identificado"
     )
+
+    respuestaJson.segundos_sesion = cobro.segundos_sesion
 
     return new Response(JSON.stringify(respuestaJson), {
       headers: {

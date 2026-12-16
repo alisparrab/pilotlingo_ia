@@ -1,6 +1,9 @@
 
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Permiso para conectarse a Supabase y Gemini (necesario en release) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <!-- Permiso para utilizar el micrófono -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
