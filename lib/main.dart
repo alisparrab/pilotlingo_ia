@@ -1253,7 +1253,8 @@ class _FragmentoAudio {
   });
 }
 
-class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
+class _LiveCopilotScreenState extends State<LiveCopilotScreen>
+    with SingleTickerProviderStateMixin {
   // Umbrales dBFS: los valores de amplitud de record son negativos.
   static const double _umbralInicioVozDbfs = -30.0;
   static const double _umbralContinuidadVozDbfs = -37.0;
@@ -1288,6 +1289,14 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
   String _resumenInterlocutor = '';
   String _estrategia = '';
   List<Map<String, String>> _lineasBilingues = [];
+  // true mientras se espera el idioma de la intervención en curso.
+  bool _identificandoIdioma = false;
+
+  // Animación de pulso para el indicador de estado.
+  late final AnimationController _pulso = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  )..repeat(reverse: true);
 
   Future<void>? _procesoRotacion;
   Future<void>? _procesoCola;
@@ -1305,6 +1314,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
       recorder.dispose();
     }
     _cronometroSesion.stop();
+    _pulso.dispose();
     super.dispose();
   }
 
@@ -1669,27 +1679,143 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
     final bytes = await File(ruta).readAsBytes();
     if (bytes.isEmpty) throw Exception('El fragmento de audio está vacío.');
 
-    final response = await http.post(
-      Uri.parse(kProcesarAudioUrl),
-      headers: {
-        'Content-Type': 'application/json',
-        'apikey': kSupabasePublishableKey,
-        'Authorization': 'Bearer $token',
-      },
-      body: jsonEncode({
-        'usuario_id': _userId,
-        'audio_base64': base64Encode(bytes),
-        'mime_type': 'audio/mp4',
-        'segundos_audio': double.parse(segundosAudio.toStringAsFixed(2)),
-        'contexto': widget.contexto,
-        'notas_usuario': widget.notas,
-        'documentos_contexto': widget.documentosContexto,
-      }),
-    );
+    if (mounted) setState(() => _identificandoIdioma = true);
 
+    // Se pide la respuesta en streaming: el servidor envía una línea JSON
+    // por evento (idioma, cada frase, final) para mostrarla apenas llega.
+    final cliente = http.Client();
+    try {
+      final solicitud = http.Request('POST', Uri.parse(kProcesarAudioUrl))
+        ..headers.addAll({
+          'Content-Type': 'application/json',
+          'apikey': kSupabasePublishableKey,
+          'Authorization': 'Bearer $token',
+        })
+        ..body = jsonEncode({
+          'usuario_id': _userId,
+          'audio_base64': base64Encode(bytes),
+          'mime_type': 'audio/mp4',
+          'segundos_audio': double.parse(segundosAudio.toStringAsFixed(2)),
+          'contexto': widget.contexto,
+          'notas_usuario': widget.notas,
+          'documentos_contexto': widget.documentosContexto,
+          'stream': true,
+        });
+
+      final response = await cliente
+          .send(solicitud)
+          .timeout(const Duration(seconds: 25));
+      final tipo = response.headers['content-type'] ?? '';
+
+      if (response.statusCode == 200 && tipo.contains('ndjson')) {
+        await _leerRespuestaEnVivo(response);
+        return;
+      }
+
+      // Respuesta normal (errores, sin saldo, límite de tiempo, etc.).
+      final texto = await response.stream
+          .bytesToString()
+          .timeout(const Duration(seconds: 25));
+      await _procesarRespuestaJson(response.statusCode, texto);
+    } finally {
+      cliente.close();
+      if (mounted && _identificandoIdioma) {
+        setState(() => _identificandoIdioma = false);
+      }
+    }
+  }
+
+  // Lee los eventos del servidor a medida que llegan.
+  Future<void> _leerRespuestaEnVivo(http.StreamedResponse response) async {
+    var nuevaRespuesta = true;
+    final lineas = response.stream
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .timeout(const Duration(seconds: 25));
+
+    await for (final linea in lineas) {
+      if (linea.trim().isEmpty) continue;
+      Map<String, dynamic> evento;
+      try {
+        evento = Map<String, dynamic>.from(jsonDecode(linea) as Map);
+      } catch (_) {
+        continue;
+      }
+      if (!mounted) return;
+
+      switch (evento['tipo']) {
+        case 'idioma':
+          setState(() {
+            _idiomaDetectado = (evento['idioma_detectado'] ?? '').toString();
+            _identificandoIdioma = false;
+          });
+          break;
+        case 'linea':
+          setState(() {
+            if (nuevaRespuesta) {
+              // Primera frase de una respuesta nueva: reemplaza la anterior.
+              nuevaRespuesta = false;
+              _lineasBilingues = [];
+              _resumenInterlocutor = '';
+              _estrategia = '';
+            }
+            _lineasBilingues = [
+              ..._lineasBilingues,
+              {
+                'respuesta': (evento['linea_respuesta'] ?? '').toString(),
+                'espanol': (evento['traduccion_linea_es'] ?? '').toString(),
+              },
+            ];
+            _estado = 'Respondiendo…';
+          });
+          break;
+        case 'final':
+          if (evento['es_accionable'] == true) {
+            final finales = _convertirLineas(evento['respuesta_bilingue_lineas']);
+            setState(() {
+              _idiomaDetectado = (evento['idioma_detectado'] ?? '').toString();
+              _resumenInterlocutor =
+                  (evento['resumen_interlocutor_es'] ?? '').toString();
+              _estrategia = (evento['estrategia_es'] ?? '').toString();
+              if (finales.isNotEmpty) _lineasBilingues = finales;
+              _estado = _escuchando
+                  ? 'Respuesta lista. Continúo escuchando...'
+                  : 'Intervención analizada.';
+            });
+          } else if (!_escuchando) {
+            setState(() => _estado = 'Audio recibido.');
+          }
+          break;
+        case 'error':
+          final error = (evento['error'] ?? 'Error desconocido').toString();
+          _mostrarMensaje('No se pudo analizar: $error');
+          setState(() => _estado = 'Error al procesar un fragmento.');
+          throw Exception(error);
+      }
+    }
+  }
+
+  List<Map<String, String>> _convertirLineas(dynamic rawLineas) {
+    final lineas = <Map<String, String>>[];
+    if (rawLineas is List) {
+      for (final item in rawLineas) {
+        if (item is Map) {
+          lineas.add({
+            'respuesta':
+                (item['linea_respuesta'] ?? item['linea_ingles_sencillo'] ?? '')
+                    .toString(),
+            'espanol': (item['traduccion_linea_es'] ?? '').toString(),
+          });
+        }
+      }
+    }
+    return lineas;
+  }
+
+  Future<void> _procesarRespuestaJson(int statusCode, String texto) async {
     dynamic decoded;
     try {
-      decoded = response.body.isNotEmpty ? jsonDecode(response.body) : {};
+      decoded = texto.isNotEmpty ? jsonDecode(texto) : {};
     } catch (_) {
       decoded = {};
     }
@@ -1727,30 +1853,13 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
       return;
     }
 
-    if (response.statusCode != 200) {
-      _mostrarMensaje(
-        'Error ${response.statusCode}: ${body['error'] ?? response.body}',
-      );
+    if (statusCode != 200) {
+      _mostrarMensaje('Error $statusCode: ${body['error'] ?? texto}');
       if (mounted) setState(() => _estado = 'Error al procesar un fragmento.');
-      throw Exception(
-        'HTTP ${response.statusCode}: ${body['error'] ?? response.body}',
-      );
+      throw Exception('HTTP $statusCode: ${body['error'] ?? texto}');
     }
 
-    final lineas = <Map<String, String>>[];
-    final rawLineas = body['respuesta_bilingue_lineas'];
-    if (rawLineas is List) {
-      for (final item in rawLineas) {
-        if (item is Map) {
-          lineas.add({
-            'respuesta':
-                (item['linea_respuesta'] ?? item['linea_ingles_sencillo'] ?? '')
-                    .toString(),
-            'espanol': (item['traduccion_linea_es'] ?? '').toString(),
-          });
-        }
-      }
-    }
+    final lineas = _convertirLineas(body['respuesta_bilingue_lineas']);
 
     if (mounted && body['es_accionable'] == true) {
       setState(() {
@@ -1901,6 +2010,187 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
     );
   }
 
+  // Estado visible de la escucha: color, ícono y texto grandes.
+  ({Color color, IconData icono, String titulo, bool animado}) _faseActual() {
+    if (_finalizando) {
+      return (
+        color: const Color(0xFF90A4AE),
+        icono: Icons.hourglass_top,
+        titulo: 'FINALIZANDO',
+        animado: true,
+      );
+    }
+    if (_escuchando && _vozActiva) {
+      return (
+        color: const Color(0xFF66BB6A),
+        icono: Icons.record_voice_over,
+        titulo: 'ESCUCHANDO INTERVENCIÓN',
+        animado: true,
+      );
+    }
+    if (_analizando) {
+      return (
+        color: const Color(0xFFFFB74D),
+        icono: Icons.auto_awesome,
+        titulo: 'ANALIZANDO RESPUESTA',
+        animado: true,
+      );
+    }
+    if (_escuchando) {
+      return (
+        color: const Color(0xFF4DD0E1),
+        icono: Icons.hearing,
+        titulo: 'ESCUCHANDO',
+        animado: true,
+      );
+    }
+    return (
+      color: const Color(0xFF78909C),
+      icono: Icons.mic_off,
+      titulo: 'EN PAUSA',
+      animado: false,
+    );
+  }
+
+  Widget _indicadorEstado() {
+    final fase = _faseActual();
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 250),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
+      decoration: BoxDecoration(
+        color: fase.color.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: fase.color, width: 2),
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              AnimatedBuilder(
+                animation: _pulso,
+                builder: (context, child) {
+                  final escala = fase.animado ? 1.0 + 0.18 * _pulso.value : 1.0;
+                  return Transform.scale(scale: escala, child: child);
+                },
+                child: Container(
+                  width: 56,
+                  height: 56,
+                  decoration: BoxDecoration(
+                    color: fase.color,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(fase.icono, color: Colors.black87, size: 30),
+                ),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      fase.titulo,
+                      style: TextStyle(
+                        color: fase.color,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.5,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _estado,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    _formatearTiempo(_segundosSesion),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 1,
+                    ),
+                  ),
+                  if (widget.esPlanFree)
+                    const Text(
+                      'máx. 20:00',
+                      style: TextStyle(color: Colors.white54, fontSize: 11),
+                    ),
+                ],
+              ),
+            ],
+          ),
+          if (_analizando) ...[
+            const SizedBox(height: 14),
+            LinearProgressIndicator(
+              color: fase.color,
+              backgroundColor: const Color(0xFF33445F),
+              minHeight: 5,
+              borderRadius: BorderRadius.circular(3),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // El idioma se actualiza con cada intervención: mientras alguien habla
+  // o se analiza, se indica para que no parezca congelado.
+  Widget _contenidoIdioma() {
+    final hablando = _escuchando && _vozActiva;
+    final esperando = hablando || (_analizando && _identificandoIdioma);
+    if (!esperando) {
+      return Text(
+        _idiomaDetectado.isEmpty
+            ? 'Aún no se ha detectado un idioma.'
+            : _idiomaDetectado,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 17,
+          fontWeight: FontWeight.w600,
+        ),
+      );
+    }
+    return Row(
+      children: [
+        const SizedBox(
+          width: 16,
+          height: 16,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: Color(0xFF80CBC4),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            hablando
+                ? 'Captando la intervención…'
+                : 'Identificando idioma…',
+            style: const TextStyle(
+              color: Color(0xFF80CBC4),
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+        if (_idiomaDetectado.isNotEmpty)
+          Text(
+            'antes: $_idiomaDetectado',
+            style: const TextStyle(color: Colors.white38, fontSize: 12),
+          ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     // El botón "atrás" de Android también debe detener y cerrar la sesión.
@@ -1940,77 +2230,10 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
           child: ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF15243A),
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: Column(
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(
-                          _escuchando ? Icons.graphic_eq : Icons.mic_none,
-                          color: _escuchando
-                              ? const Color(0xFF80CBC4)
-                              : Colors.white70,
-                          size: 25,
-                        ),
-                        const SizedBox(width: 9),
-                        Flexible(
-                          child: Text(
-                            _estado,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      _formatearTiempo(_segundosSesion),
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 34,
-                        fontWeight: FontWeight.bold,
-                        letterSpacing: 2,
-                      ),
-                    ),
-                    if (widget.esPlanFree)
-                      const Text(
-                        'Límite de esta sesión: 20:00',
-                        style: TextStyle(color: Colors.white60, fontSize: 12),
-                      ),
-                    // Indicador mientras Gemini analiza un fragmento; la
-                    // escucha sigue activa al mismo tiempo.
-                    if (_analizando) ...[
-                      const SizedBox(height: 12),
-                      const LinearProgressIndicator(
-                        color: Color(0xFF80CBC4),
-                        backgroundColor: Color(0xFF33445F),
-                      ),
-                      const SizedBox(height: 6),
-                      const Text(
-                        'Analizando…',
-                        style: TextStyle(
-                          color: Color(0xFF80CBC4),
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(height: 14),
+              // Botón principal arriba, siempre visible.
               if (!_escuchando)
                 SizedBox(
-                  height: 52,
+                  height: 56,
                   child: ElevatedButton.icon(
                     onPressed: _finalizando
                         ? null
@@ -2021,6 +2244,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
                       _finalizando
                           ? Icons.hourglass_top
                           : (_limiteAlcanzado ? Icons.arrow_back : Icons.mic),
+                      size: 26,
                     ),
                     label: Text(
                       _finalizando
@@ -2029,67 +2253,52 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
                                 ? 'Volver a configuración'
                                 : 'Iniciar escucha'),
                       style: const TextStyle(
-                        fontSize: 16,
+                        fontSize: 18,
                         fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF26A69A),
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
                       ),
                     ),
                   ),
                 )
               else
                 SizedBox(
-                  height: 52,
+                  height: 56,
                   child: OutlinedButton.icon(
                     onPressed: () => _detenerEscucha(),
-                    icon: const Icon(Icons.stop_circle_outlined),
+                    icon: const Icon(Icons.stop_circle_outlined, size: 26),
                     label: const Text(
                       'Detener sesión',
                       style: TextStyle(
-                        fontSize: 16,
+                        fontSize: 18,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
                     style: OutlinedButton.styleFrom(
                       foregroundColor: Colors.white,
-                      side: const BorderSide(color: Color(0xFFEF9A9A)),
+                      side: const BorderSide(
+                        color: Color(0xFFEF9A9A),
+                        width: 2,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
                     ),
                   ),
                 ),
               const SizedBox(height: 14),
+              _indicadorEstado(),
+              const SizedBox(height: 14),
               _tarjetaOscura(
                 titulo: 'IDIOMA DETECTADO AUTOMÁTICAMENTE',
                 icono: Icons.language,
-                contenido: Text(
-                  _idiomaDetectado.isEmpty
-                      ? 'Aún no se ha detectado un idioma.'
-                      : _idiomaDetectado,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 17,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
+                contenido: _contenidoIdioma(),
               ),
-              if (_resumenInterlocutor.isNotEmpty)
-                _tarjetaOscura(
-                  titulo: 'RESUMEN DEL INTERLOCUTOR',
-                  icono: Icons.forum_outlined,
-                  contenido: Text(
-                    _resumenInterlocutor,
-                    style: const TextStyle(color: Colors.white, fontSize: 15),
-                  ),
-                ),
-              if (_estrategia.isNotEmpty)
-                _tarjetaOscura(
-                  titulo: 'ESTRATEGIA SUGERIDA',
-                  icono: Icons.lightbulb_outline,
-                  contenido: Text(
-                    _estrategia,
-                    style: const TextStyle(
-                      color: Color(0xFFFFE0A3),
-                      fontSize: 15,
-                    ),
-                  ),
-                ),
               if (_lineasBilingues.isNotEmpty)
                 _tarjetaOscura(
                   titulo:
@@ -2119,6 +2328,27 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
                         ),
                       ],
                     ],
+                  ),
+                ),
+              if (_resumenInterlocutor.isNotEmpty)
+                _tarjetaOscura(
+                  titulo: 'RESUMEN DEL INTERLOCUTOR',
+                  icono: Icons.forum_outlined,
+                  contenido: Text(
+                    _resumenInterlocutor,
+                    style: const TextStyle(color: Colors.white, fontSize: 15),
+                  ),
+                ),
+              if (_estrategia.isNotEmpty)
+                _tarjetaOscura(
+                  titulo: 'ESTRATEGIA SUGERIDA',
+                  icono: Icons.lightbulb_outline,
+                  contenido: Text(
+                    _estrategia,
+                    style: const TextStyle(
+                      color: Color(0xFFFFE0A3),
+                      fontSize: 15,
+                    ),
                   ),
                 ),
               const SizedBox(height: 8),
