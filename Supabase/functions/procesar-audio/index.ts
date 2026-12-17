@@ -26,8 +26,20 @@ const MODELO_RESPALDO =
 // conversación en vivo conviene el mínimo: responde mucho más rápido.
 // Los Flash-Lite aceptan "minimal"; los Flash 3.x, como mínimo "low";
 // los modelos 2.5 se desactivan con thinkingBudget 0.
+// Se puede subir sin editar código con el secreto GEMINI_NIVEL_RAZONAMIENTO
+// ("minimal", "low", "medium" o "high"): más nivel, más calidad y más espera.
+const NIVEL_RAZONAMIENTO =
+  (Deno.env.get("GEMINI_NIVEL_RAZONAMIENTO") || "").trim().toLowerCase()
+
 function configuracionRazonamiento(modelo: string): Record<string, unknown> {
   if (modelo.startsWith("gemini-2")) return { thinkingBudget: 0 }
+  if (NIVEL_RAZONAMIENTO) {
+    // gemini-3.8-flash no acepta "minimal"; su mínimo es "low".
+    if (NIVEL_RAZONAMIENTO === "minimal" && !modelo.includes("flash-lite")) {
+      return { thinkingLevel: "low" }
+    }
+    return { thinkingLevel: NIVEL_RAZONAMIENTO }
+  }
   if (modelo.includes("flash-lite")) return { thinkingLevel: "minimal" }
   return { thinkingLevel: "low" }
 }
