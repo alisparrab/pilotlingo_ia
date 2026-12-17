@@ -11,7 +11,7 @@ const corsHeaders = {
 const TIMEOUT_SUPABASE = 10000
 // Tiempo máximo de espera por modelo. El principal tiene menos margen
 // para pasar rápido al respaldo si está saturado o limitado.
-const TIMEOUT_GEMINI_PRINCIPAL = 12000
+const TIMEOUT_GEMINI_PRINCIPAL = 10000
 const TIMEOUT_GEMINI_RESPALDO = 25000
 const MAX_CARACTERES_DOCUMENTOS = 1800
 
@@ -373,7 +373,8 @@ JSON estricto y estos campos:
 2. "idioma_detectado": nombre del idioma identificado.
 3. "resumen_interlocutor_es": síntesis breve en español, máximo 15 palabras.
 4. "estrategia_es": consejo táctico en español, máximo 25 palabras.
-5. "respuesta_bilingue_lineas": lista de frases cortas.
+5. "respuesta_bilingue_lineas": lista de 2 o 3 frases cortas, de máximo
+   15 palabras cada una. Nunca más de 3 frases.
 
 Cada elemento de "respuesta_bilingue_lineas" debe contener:
 - "linea_respuesta": una frase en el idioma detectado.
