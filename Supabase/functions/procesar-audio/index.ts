@@ -9,27 +9,19 @@ const corsHeaders = {
 }
 
 const TIMEOUT_SUPABASE = 10000
-// Tiempo máximo de espera por modelo. El principal tiene menos margen
-// para pasar rápido al respaldo si está saturado o limitado.
-const TIMEOUT_GEMINI_PRINCIPAL = 8000
-const TIMEOUT_GEMINI_RESPALDO = 8000
-// Si el principal no contesta en este tiempo, se lanza también el
-// respaldo y se usa la primera respuesta válida de los dos.
-const ESPERA_ANTES_DE_RESPALDO = 3500
-// Tope total para Gemini, por debajo de los 20 s que espera la app.
-const TOPE_TOTAL_GEMINI = 14000
 const MAX_CARACTERES_DOCUMENTOS = 1800
 
 // Se pueden cambiar sin editar código con los secretos
-// GEMINI_MODELO_PRINCIPAL y GEMINI_MODELO_RESPALDO en Supabase.
+// GEMINI_MODELO_PRINCIPAL y GEMINI_MODELO_SEGUNDO en Supabase.
+// El segundo es de otra familia para que no se sature junto al principal.
 const MODELO_PRINCIPAL =
   (Deno.env.get("GEMINI_MODELO_PRINCIPAL") || "").trim() || "gemini-3.1-flash-lite"
-const MODELO_RESPALDO =
-  (Deno.env.get("GEMINI_MODELO_RESPALDO") || "").trim() || "gemini-3.5-flash-lite"
+const MODELO_SEGUNDO =
+  (Deno.env.get("GEMINI_MODELO_SEGUNDO") || "").trim() || "gemini-3.6-flash"
 
 // Nivel de razonamiento interno ("thinking") de cada modelo. Para una
 // conversación en vivo conviene el mínimo: responde mucho más rápido.
-// Los Flash-Lite aceptan "minimal"; los Flash 3.x, como mínimo "low";
+// Casi todos aceptan "minimal"; gemini-3.8-flash, como mínimo "low";
 // los modelos 2.5 se desactivan con thinkingBudget 0.
 // Se puede subir sin editar código con el secreto GEMINI_NIVEL_RAZONAMIENTO
 // ("minimal", "low", "medium" o "high"): más nivel, más calidad y más espera.
@@ -40,13 +32,13 @@ function configuracionRazonamiento(modelo: string): Record<string, unknown> {
   if (modelo.startsWith("gemini-2")) return { thinkingBudget: 0 }
   if (NIVEL_RAZONAMIENTO) {
     // gemini-3.8-flash no acepta "minimal"; su mínimo es "low".
-    if (NIVEL_RAZONAMIENTO === "minimal" && !modelo.includes("flash-lite")) {
+    if (NIVEL_RAZONAMIENTO === "minimal" && modelo.startsWith("gemini-3.8")) {
       return { thinkingLevel: "low" }
     }
     return { thinkingLevel: NIVEL_RAZONAMIENTO }
   }
-  if (modelo.includes("flash-lite")) return { thinkingLevel: "minimal" }
-  return { thinkingLevel: "low" }
+  if (modelo.startsWith("gemini-3.8")) return { thinkingLevel: "low" }
+  return { thinkingLevel: "minimal" }
 }
 
 
@@ -84,49 +76,16 @@ function motivoFalloGemini(status: number, data: any): string {
   return `HTTP ${status}${estado}${mensaje ? ` - ${mensaje}` : ""}`
 }
 
-async function solicitarGemini(
-  modelo: string,
-  apiKey: string,
-  requestBody: string,
-  timeout: number
-): Promise<{ ok: boolean; status: number; data: any; texto: string }> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeout)
+// ------------------------------------------------------------------
+// Carrera de dos modelos con respuesta en streaming.
+// Se lanzan los dos a la vez (de familias distintas para que no se
+// saturen juntos). Gana el primero que entrega texto; el otro se cancela.
+// ------------------------------------------------------------------
 
-  try {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": apiKey
-        },
-        body: requestBody,
-        signal: controller.signal
-      }
-    )
-
-    const texto = await response.text()
-
-    let data: any
-
-    try {
-      data = JSON.parse(texto)
-    } catch {
-      data = { respuesta_original: texto }
-    }
-
-    return {
-      ok: response.ok,
-      status: response.status,
-      data,
-      texto
-    }
-  } finally {
-    clearTimeout(timer)
-  }
-}
+// Tiempo máximo para que un modelo entregue su primer texto.
+const TIMEOUT_PRIMER_TEXTO = 8000
+// Tiempo máximo para terminar la respuesta completa.
+const TIMEOUT_RESPUESTA_COMPLETA = 15000
 
 function crearSolicitud(modelo: string, partes: any[]): string {
   return JSON.stringify({
@@ -139,90 +98,253 @@ function crearSolicitud(modelo: string, partes: any[]): string {
   })
 }
 
-type ResultadoGemini =
-  | { ok: true; modelo: string; texto: string }
-  | { ok: false; errores: string[] }
-
-// Un intento con un modelo. Nunca lanza error: devuelve texto o motivo.
-async function intentarModelo(
-  modelo: string,
-  apiKey: string,
-  partes: any[],
-  timeout: number,
-  etiqueta: string
-): Promise<{ texto?: string; error?: string }> {
-  const inicio = Date.now()
+// Lee el flujo SSE de streamGenerateContent y entrega los textos nuevos.
+async function* leerTextosSse(cuerpo: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const lector = cuerpo.getReader()
+  const decodificador = new TextDecoder()
+  let pendiente = ""
   try {
-    const r = await solicitarGemini(modelo, apiKey, crearSolicitud(modelo, partes), timeout)
-    const ms = Date.now() - inicio
-    const texto = r.data?.candidates?.[0]?.content?.parts?.[0]?.text
-    if (r.ok && texto) {
-      console.log(`[GEMINI OK] ${modelo}${etiqueta} en ${ms} ms`)
-      return { texto }
+    while (true) {
+      const { value, done } = await lector.read()
+      if (done) break
+      pendiente += decodificador.decode(value, { stream: true })
+      let corte: number
+      while ((corte = pendiente.indexOf("\n")) >= 0) {
+        const linea = pendiente.slice(0, corte).trim()
+        pendiente = pendiente.slice(corte + 1)
+        if (!linea.startsWith("data:")) continue
+        const datos = linea.slice(5).trim()
+        if (!datos || datos === "[DONE]") continue
+        let json: any
+        try {
+          json = JSON.parse(datos)
+        } catch {
+          continue
+        }
+        if (json?.error) {
+          throw new Error(motivoFalloGemini(json.error.code ?? 500, json))
+        }
+        const partes = json?.candidates?.[0]?.content?.parts ?? []
+        const texto = partes
+          .filter((p: any) => !p.thought && typeof p.text === "string")
+          .map((p: any) => p.text)
+          .join("")
+        if (texto) yield texto
+      }
     }
-    const motivo = r.ok
-      ? `Sin texto (motivo: ${r.data?.candidates?.[0]?.finishReason ?? r.data?.promptFeedback?.blockReason ?? "desconocido"})`
-      : motivoFalloGemini(r.status, r.data)
-    console.warn(`[GEMINI FALLO] ${modelo}${etiqueta} en ${ms} ms: ${motivo}`)
-    return { error: `${modelo}: ${motivo}` }
-  } catch (error) {
-    const ms = Date.now() - inicio
-    const esTimeout = error instanceof Error && error.name === "AbortError"
-    const motivo = esTimeout
-      ? `Timeout tras ${timeout} ms`
-      : error instanceof Error ? error.message : String(error)
-    console.warn(`[GEMINI FALLO] ${modelo}${etiqueta} en ${ms} ms: ${motivo}`)
-    return { error: `${modelo}: ${motivo}` }
+  } finally {
+    lector.releaseLock()
   }
 }
 
-// Carrera de modelos: arranca el principal; si a los 3,5 s no contestó
-// (o falló antes), arranca el respaldo. Gana la primera respuesta válida.
-// Si los dos fallan rápido (p. ej. 503 por saturación), reintenta una vez.
-async function consultarGemini(apiKey: string, partes: any[]): Promise<ResultadoGemini> {
+type Participante = {
+  modelo: string
+  controlador: AbortController
+  primerTexto: string
+  resto: AsyncIterator<string>
+  msPrimerTexto: number
+}
+
+type Carrera = {
+  ganador: Promise<Participante | null>
+  errores: string[]
+  cancelar: () => void
+  inicio: number
+}
+
+function lanzarParticipante(
+  modelo: string,
+  apiKey: string,
+  partes: any[],
+  controlador: AbortController,
+  inicio: number,
+  errores: string[]
+): Promise<Participante> {
+  const temporizador = setTimeout(() => controlador.abort(), TIMEOUT_PRIMER_TEXTO)
+  return (async () => {
+    try {
+      const respuesta = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelo}:streamGenerateContent?alt=sse`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+          body: crearSolicitud(modelo, partes),
+          signal: controlador.signal
+        }
+      )
+      if (!respuesta.ok || !respuesta.body) {
+        const texto = await respuesta.text().catch(() => "")
+        let data: any
+        try { data = JSON.parse(texto) } catch { data = { respuesta_original: texto } }
+        throw new Error(motivoFalloGemini(respuesta.status, data))
+      }
+      const iterador = leerTextosSse(respuesta.body)[Symbol.asyncIterator]()
+      const primero = await iterador.next()
+      if (primero.done || !primero.value) throw new Error("Respuesta vacía")
+      clearTimeout(temporizador)
+      return {
+        modelo,
+        controlador,
+        primerTexto: primero.value,
+        resto: iterador,
+        msPrimerTexto: Date.now() - inicio
+      }
+    } catch (error) {
+      clearTimeout(temporizador)
+      const esTimeout = error instanceof Error && error.name === "AbortError"
+      const motivo = esTimeout
+        ? `Sin texto tras ${TIMEOUT_PRIMER_TEXTO} ms (o cancelado)`
+        : error instanceof Error ? error.message : String(error)
+      // Un modelo cancelado porque el otro ganó no es un fallo real.
+      if (!controlador.signal.reason?.ganoOtro) {
+        console.warn(`[GEMINI FALLO] ${modelo} en ${Date.now() - inicio} ms: ${motivo}`)
+        errores.push(`${modelo}: ${motivo}`)
+      }
+      throw error
+    }
+  })()
+}
+
+function iniciarCarrera(apiKey: string, partes: any[]): Carrera {
   const inicio = Date.now()
   const errores: string[] = []
+  const modelos = Array.from(new Set([MODELO_PRINCIPAL, MODELO_SEGUNDO]))
+  const controladores = modelos.map(() => new AbortController())
 
-  return await new Promise<ResultadoGemini>((resolver) => {
-    let terminado = false
-    let pendientes = 0
-    let respaldoLanzado = false
-    let reintentoHecho = false
-
-    const terminar = (r: ResultadoGemini) => {
-      if (terminado) return
-      terminado = true
-      clearTimeout(temporizador)
-      resolver(r)
-    }
-
-    const lanzar = (modelo: string, timeout: number, etiqueta: string) => {
-      pendientes++
-      intentarModelo(modelo, apiKey, partes, timeout, etiqueta).then((r) => {
-        pendientes--
-        if (r.texto) return terminar({ ok: true, modelo, texto: r.texto })
-        if (r.error) errores.push(r.error)
-        if (terminado) return
-        if (!respaldoLanzado) return lanzarRespaldo()
-        if (pendientes > 0) return
-        const restante = TOPE_TOTAL_GEMINI - (Date.now() - inicio)
-        if (!reintentoHecho && restante > 4000) {
-          reintentoHecho = true
-          return lanzar(MODELO_PRINCIPAL, Math.min(restante, TIMEOUT_GEMINI_PRINCIPAL), " (reintento)")
-        }
-        terminar({ ok: false, errores })
+  const ganador = (async (): Promise<Participante | null> => {
+    try {
+      const primero = await Promise.any(
+        modelos.map((m, i) =>
+          lanzarParticipante(m, apiKey, partes, controladores[i], inicio, errores)
+        )
+      )
+      controladores.forEach((c) => {
+        if (c !== primero.controlador) c.abort({ ganoOtro: true })
       })
+      console.log(`[GEMINI PRIMER TEXTO] ${primero.modelo} en ${primero.msPrimerTexto} ms`)
+      return primero
+    } catch {
+      // Los dos fallaron (p. ej. saturación). Un reintento si hay tiempo.
+      if (Date.now() - inicio > 5000) return null
+      const controlador = new AbortController()
+      controladores.push(controlador)
+      try {
+        const r = await lanzarParticipante(
+          MODELO_PRINCIPAL, apiKey, partes, controlador, inicio, errores
+        )
+        console.log(`[GEMINI PRIMER TEXTO] ${r.modelo} (reintento) en ${r.msPrimerTexto} ms`)
+        return r
+      } catch {
+        return null
+      }
     }
+  })()
 
-    const lanzarRespaldo = () => {
-      if (respaldoLanzado || terminado) return
-      respaldoLanzado = true
-      lanzar(MODELO_RESPALDO, TIMEOUT_GEMINI_RESPALDO, " (respaldo)")
+  return {
+    ganador,
+    errores,
+    inicio,
+    cancelar: () => controladores.forEach((c) => c.abort({ ganoOtro: true }))
+  }
+}
+
+// Lee el resto de la respuesta del ganador. onTexto recibe el texto
+// acumulado cada vez que llega un trozo nuevo.
+async function completarRespuesta(
+  participante: Participante,
+  inicio: number,
+  onTexto: (acumulado: string) => void
+): Promise<string> {
+  const temporizador = setTimeout(
+    () => participante.controlador.abort(),
+    TIMEOUT_RESPUESTA_COMPLETA
+  )
+  let acumulado = participante.primerTexto
+  onTexto(acumulado)
+  try {
+    while (true) {
+      const r = await participante.resto.next()
+      if (r.done) break
+      acumulado += r.value
+      onTexto(acumulado)
     }
+  } finally {
+    clearTimeout(temporizador)
+  }
+  console.log(`[GEMINI OK] ${participante.modelo} completo en ${Date.now() - inicio} ms`)
+  return acumulado
+}
 
-    const temporizador = setTimeout(lanzarRespaldo, ESPERA_ANTES_DE_RESPALDO)
-    lanzar(MODELO_PRINCIPAL, TIMEOUT_GEMINI_PRINCIPAL, "")
-  })
+// ------------------------------------------------------------------
+// Lectura parcial del JSON mientras se escribe, para mostrar cada
+// frase apenas está completa.
+// ------------------------------------------------------------------
+
+function leerCampoTexto(texto: string, campo: string): string | null {
+  const m = new RegExp(`"${campo}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(texto)
+  if (!m) return null
+  try {
+    return JSON.parse(`"${m[1]}"`)
+  } catch {
+    return null
+  }
+}
+
+function leerLineasCompletas(
+  texto: string
+): { linea_respuesta: string; traduccion_linea_es: string }[] {
+  const clave = texto.indexOf('"respuesta_bilingue_lineas"')
+  if (clave < 0) return []
+  const corchete = texto.indexOf("[", clave)
+  if (corchete < 0) return []
+  const resultado: { linea_respuesta: string; traduccion_linea_es: string }[] = []
+  // Recorre el texto respetando comillas y escapes para encontrar cada
+  // objeto {...} ya cerrado dentro de la lista.
+  let profundidad = 0
+  let enTexto = false
+  let escape = false
+  let inicioObjeto = -1
+  for (let i = corchete + 1; i < texto.length; i++) {
+    const c = texto[i]
+    if (enTexto) {
+      if (escape) escape = false
+      else if (c === "\\") escape = true
+      else if (c === '"') enTexto = false
+      continue
+    }
+    if (c === '"') enTexto = true
+    else if (c === "{") {
+      if (profundidad === 0) inicioObjeto = i
+      profundidad++
+    } else if (c === "}") {
+      profundidad--
+      if (profundidad === 0 && inicioObjeto >= 0) {
+        try {
+          const item = JSON.parse(texto.slice(inicioObjeto, i + 1))
+          resultado.push({
+            linea_respuesta: String(item.linea_respuesta ?? ""),
+            traduccion_linea_es: String(item.traduccion_linea_es ?? "")
+          })
+        } catch {
+          // objeto mal formado: se ignora
+        }
+        inicioObjeto = -1
+      }
+    } else if (c === "]" && profundidad === 0) break
+  }
+  return resultado
+}
+
+function normalizarRespuesta(respuestaJson: any): any {
+  respuestaJson.respuesta_bilingue_lineas = Array.isArray(
+    respuestaJson.respuesta_bilingue_lineas
+  )
+    ? respuestaJson.respuesta_bilingue_lineas.map((item: any) => ({
+        linea_respuesta: String(item.linea_respuesta ?? item.linea_ingles_sencillo ?? ""),
+        traduccion_linea_es: String(item.traduccion_linea_es ?? "")
+      }))
+    : []
+  return respuestaJson
 }
 
 serve(async (req) => {
@@ -231,6 +353,9 @@ serve(async (req) => {
   }
 
   let etapa = "Inicio"
+  // Carrera de modelos en curso; se cancela si la solicitud termina antes.
+  let carrera: Carrera | null = null
+  let carreraEntregada = false
 
   try {
     console.log("[INICIO] Nueva solicitud recibida")
@@ -248,8 +373,13 @@ serve(async (req) => {
       contexto,
       notas_usuario,
       documentos_contexto,
-      texto_prueba
+      texto_prueba,
+      stream
     } = body
+
+    // La app nueva pide la respuesta en streaming (una línea JSON por
+    // evento) para mostrar cada frase apenas está lista.
+    const quiereStream = stream === true
 
     // accion: "iniciar_sesion" | "finalizar_sesion" | "procesar" (por defecto)
     const accionSolicitada =
@@ -374,20 +504,22 @@ intervención relevante, responde:
 {
   "es_accionable": false,
   "idioma_detectado": "",
+  "respuesta_bilingue_lineas": [],
   "resumen_interlocutor_es": "",
-  "estrategia_es": "",
-  "respuesta_bilingue_lineas": []
+  "estrategia_es": ""
 }
 
 Si contiene una pregunta, comentario o intervención relevante, responde con
-JSON estricto y estos campos:
+JSON estricto y estos campos, EN ESTE ORDEN (la app muestra cada campo
+apenas lo escribes, por eso la respuesta va antes que el resumen):
 
 1. "es_accionable": true
-2. "idioma_detectado": nombre del idioma identificado.
-3. "resumen_interlocutor_es": síntesis breve en español, máximo 15 palabras.
-4. "estrategia_es": consejo táctico en español, máximo 25 palabras.
-5. "respuesta_bilingue_lineas": lista de 2 o 3 frases cortas, de máximo
-   15 palabras cada una. Nunca más de 3 frases.
+2. "idioma_detectado": nombre del idioma identificado, en español
+   (por ejemplo "Inglés", "Portugués").
+3. "respuesta_bilingue_lineas": lista de EXACTAMENTE 3 frases cortas, de
+   máximo 15 palabras cada una. Siempre 3, ni más ni menos.
+4. "resumen_interlocutor_es": síntesis breve en español, máximo 15 palabras.
+5. "estrategia_es": consejo táctico en español, máximo 25 palabras.
 
 Cada elemento de "respuesta_bilingue_lineas" debe contener:
 - "linea_respuesta": una frase en el idioma detectado.
@@ -422,9 +554,9 @@ IMPORTANTE:
       })
     }
 
-    const promesaGemini =
+    carrera =
       accionSolicitada === "procesar" && (audio_base64 || texto_prueba)
-        ? consultarGemini(geminiApiKey, partesGemini)
+        ? iniciarCarrera(geminiApiKey, partesGemini)
         : null
 
 
@@ -545,81 +677,126 @@ IMPORTANTE:
 
     etapa = "Respuesta de Gemini"
 
-    const gemini = await promesaGemini
+    if (!carrera) {
+      return responderJson({ error: "No se inició el análisis", codigo: "ERROR_INTERNO" }, 500)
+    }
 
-    if (!gemini || !gemini.ok) {
+    const carreraActual = carrera
+    carreraEntregada = true
+    const segundosSesion = cobro.segundos_sesion
+
+    // ---------------- Respuesta en streaming (app nueva) ----------------
+    if (quiereStream) {
+      const codificador = new TextEncoder()
+      const flujo = new ReadableStream<Uint8Array>({
+        async start(controlador) {
+          const enviar = (evento: unknown) =>
+            controlador.enqueue(codificador.encode(JSON.stringify(evento) + "\n"))
+          try {
+            const ganador = await carreraActual.ganador
+            if (!ganador) {
+              enviar({
+                tipo: "error",
+                error: "Los modelos Gemini no pudieron responder",
+                codigo: "AMBOS_MODELOS_FALLARON",
+                detalle: carreraActual.errores
+              })
+              return
+            }
+            let idiomaEnviado = false
+            let lineasEnviadas = 0
+            const texto = await completarRespuesta(ganador, carreraActual.inicio, (acumulado) => {
+              if (!idiomaEnviado) {
+                const idioma = leerCampoTexto(acumulado, "idioma_detectado")
+                if (idioma) {
+                  idiomaEnviado = true
+                  enviar({ tipo: "idioma", idioma_detectado: idioma })
+                }
+              }
+              const lineas = leerLineasCompletas(acumulado)
+              while (lineasEnviadas < lineas.length) {
+                enviar({ tipo: "linea", indice: lineasEnviadas, ...lineas[lineasEnviadas] })
+                lineasEnviadas++
+              }
+            })
+            let respuestaJson: any
+            try {
+              respuestaJson = normalizarRespuesta(JSON.parse(texto))
+            } catch {
+              enviar({ tipo: "error", error: "Gemini devolvió un JSON inválido", codigo: "JSON_GEMINI_INVALIDO" })
+              return
+            }
+            respuestaJson.segundos_sesion = segundosSesion
+            respuestaJson.modelo = ganador.modelo
+            console.log(
+              "[FINALIZADO] Modelo:", ganador.modelo,
+              "Idioma:", respuestaJson.idioma_detectado ?? "No identificado"
+            )
+            enviar({ tipo: "final", ...respuestaJson })
+          } catch (error) {
+            console.error("[ERROR STREAM]", error instanceof Error ? error.message : String(error))
+            enviar({ tipo: "error", error: "Se cortó la respuesta de Gemini", codigo: "STREAM_INTERRUMPIDO" })
+          } finally {
+            controlador.close()
+          }
+        },
+        cancel() {
+          carreraActual.cancelar()
+        }
+      })
+
+      return new Response(flujo, {
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/x-ndjson; charset=utf-8",
+          "Cache-Control": "no-cache"
+        }
+      })
+    }
+
+    // ---------------- Respuesta completa (app anterior) ----------------
+    const ganador = await carreraActual.ganador
+
+    if (!ganador) {
       return responderJson(
         {
           error: "Los modelos Gemini no pudieron responder",
           codigo: "AMBOS_MODELOS_FALLARON",
-          detalle: gemini?.errores ?? []
+          detalle: carreraActual.errores
         },
         502
       )
     }
 
-    const modeloUtilizado = gemini.modelo
-
     etapa = "Extracción de respuesta"
 
-    const respuestaTexto = gemini.texto
-
-    if (!respuestaTexto) {
-      return new Response(
-        JSON.stringify({
-          error: "Ningún modelo devolvió una respuesta válida",
-          codigo: "RESPUESTA_VACIA"
-        }),
-        {
-          status: 502,
-          headers: { ...corsHeaders, "Content-Type": "application/json" }
-        }
-      )
-    }
+    const respuestaTexto = await completarRespuesta(ganador, carreraActual.inicio, () => {})
 
     let respuestaJson: any
 
     try {
-      respuestaJson = JSON.parse(respuestaTexto)
+      respuestaJson = normalizarRespuesta(JSON.parse(respuestaTexto))
     } catch {
-      return new Response(
-        JSON.stringify({
-          error: "Gemini devolvió un JSON inválido",
-          codigo: "JSON_GEMINI_INVALIDO"
-        }),
-        {
-          status: 502,
-          headers: { ...corsHeaders, "Content-Type": "application/json" }
-        }
+      return responderJson(
+        { error: "Gemini devolvió un JSON inválido", codigo: "JSON_GEMINI_INVALIDO" },
+        502
       )
     }
 
-    // Normalizar las líneas y mantener compatibilidad con Flutter.
-    const lineas = Array.isArray(respuestaJson.respuesta_bilingue_lineas)
-      ? respuestaJson.respuesta_bilingue_lineas.map((item: any) => ({
-          linea_respuesta: String(
-            item.linea_respuesta ?? item.linea_ingles_sencillo ?? ""
-          ),
-          traduccion_linea_es: String(item.traduccion_linea_es ?? "")
-        }))
-      : []
-
-    respuestaJson.respuesta_bilingue_lineas = lineas
-
     console.log(
       "[FINALIZADO] Procesamiento exitoso. Modelo:",
-      modeloUtilizado,
+      ganador.modelo,
       "Idioma:",
       respuestaJson.idioma_detectado ?? "No identificado"
     )
 
-    respuestaJson.segundos_sesion = cobro.segundos_sesion
+    respuestaJson.segundos_sesion = segundosSesion
 
     return new Response(JSON.stringify(respuestaJson), {
       headers: {
         ...corsHeaders,
         "Content-Type": "application/json",
-        "X-LingoPilot-Model": modeloUtilizado
+        "X-LingoPilot-Model": ganador.modelo
       }
     })
   } catch (error) {
@@ -645,5 +822,9 @@ IMPORTANTE:
         headers: { ...corsHeaders, "Content-Type": "application/json" }
       }
     )
+  } finally {
+    // Si se respondió antes de usar a Gemini (error, sin saldo, etc.),
+    // cancelar las llamadas en curso para no gastar de más.
+    if (carrera && !carreraEntregada) carrera.cancelar()
   }
 })
