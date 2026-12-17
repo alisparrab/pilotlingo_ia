@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart' as fp;
 import 'package:flutter/material.dart';
+import 'package:google_sign_in/google_sign_in.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
@@ -26,6 +27,18 @@ const int kMaxCaracteresDocumentos = 1800;
 const int kMaxMbFree = 5;
 const int kMaxMbPago = 15;
 
+// ID de cliente "Web application" creado en Google Cloud Console
+// (Google Auth Platform → Clients). Es el mismo que se pega en Supabase
+// (Authentication → Sign In / Providers → Google → Client IDs).
+// Termina en ".apps.googleusercontent.com". NO es secreto.
+const String kGoogleWebClientId = '';
+
+// Dirección a la que vuelven los correos de confirmación y de
+// recuperación de contraseña (configurada en AndroidManifest.xml).
+const String kAuthRedirectUrl = 'com.pilotlingo.app://login-callback';
+
+final GlobalKey<NavigatorState> kNavigatorKey = GlobalKey<NavigatorState>();
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
@@ -33,6 +46,16 @@ Future<void> main() async {
     url: kSupabaseUrl,
     publishableKey: kSupabasePublishableKey,
   );
+
+  // Cuando la persona abre el enlace de "recuperar contraseña" del correo,
+  // Supabase la deja dentro de la app con este evento: le pedimos la nueva.
+  Supabase.instance.client.auth.onAuthStateChange.listen((data) {
+    if (data.event == AuthChangeEvent.passwordRecovery) {
+      kNavigatorKey.currentState?.push(
+        MaterialPageRoute(builder: (_) => const NuevaContrasenaScreen()),
+      );
+    }
+  });
 
   runApp(const LingoPilotApp());
 }
@@ -50,6 +73,7 @@ class LingoPilotApp extends StatelessWidget {
 
     return MaterialApp(
       title: 'Pilot Lingo IA',
+      navigatorKey: kNavigatorKey,
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1565C0)),
@@ -58,6 +82,66 @@ class LingoPilotApp extends StatelessWidget {
       home: session == null ? const LoginScreen() : const CopilotScreen(),
     );
   }
+}
+
+// ============================================================
+// AYUDAS DE AUTENTICACIÓN
+// ============================================================
+
+bool _googleIniciado = false;
+
+/// Prepara el inicio con Google una sola vez por ejecución de la app.
+Future<void> _asegurarGoogleIniciado() async {
+  if (_googleIniciado) return;
+  await GoogleSignIn.instance.initialize(serverClientId: kGoogleWebClientId);
+  _googleIniciado = true;
+}
+
+/// Cierra la sesión en Supabase y también en Google, para que la próxima vez
+/// la app vuelva a mostrar la lista de cuentas de Google.
+Future<void> cerrarSesionCompleta() async {
+  try {
+    if (kGoogleWebClientId.isNotEmpty) {
+      await _asegurarGoogleIniciado();
+      await GoogleSignIn.instance.signOut();
+    }
+  } catch (_) {
+    // Si falla Google, igual cerramos la sesión en Supabase.
+  }
+  await Supabase.instance.client.auth.signOut();
+}
+
+/// Traduce al español los errores más comunes de Supabase Auth.
+String traducirErrorAuth(AuthException e) {
+  switch (e.code) {
+    case 'invalid_credentials':
+      return 'Correo o contraseña incorrectos.';
+    case 'email_not_confirmed':
+      return 'Aún no confirmas tu correo. Revisa tu bandeja de entrada.';
+    case 'user_already_exists':
+    case 'email_exists':
+      return 'Ya existe una cuenta con ese correo. Inicia sesión.';
+    case 'weak_password':
+      return 'La contraseña es muy débil. Usa al menos 6 caracteres.';
+    case 'email_address_invalid':
+    case 'validation_failed':
+      return 'El correo no es válido.';
+    case 'over_email_send_rate_limit':
+    case 'over_request_rate_limit':
+      return 'Demasiados intentos. Espera unos minutos y vuelve a probar.';
+    case 'same_password':
+      return 'La nueva contraseña debe ser distinta de la anterior.';
+    case 'signup_disabled':
+      return 'El registro está desactivado por ahora.';
+  }
+  final msg = e.message.toLowerCase();
+  if (msg.contains('invalid login credentials')) {
+    return 'Correo o contraseña incorrectos.';
+  }
+  if (msg.contains('network') || msg.contains('socket')) {
+    return 'Sin conexión a internet. Revisa tu red.';
+  }
+  return 'No se pudo completar el acceso: ${e.message}';
 }
 
 // ============================================================
@@ -79,6 +163,13 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _loading = false;
   String? _errorMsg;
 
+  void _irAlCopiloto() {
+    if (!mounted) return;
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(builder: (_) => const CopilotScreen()),
+    );
+  }
+
   Future<void> _submit() async {
     if (_emailController.text.trim().isEmpty ||
         _passwordController.text.trim().isEmpty) {
@@ -97,18 +188,24 @@ class _LoginScreenState extends State<LoginScreen> {
       final auth = Supabase.instance.client.auth;
 
       if (_isRegister) {
-        await auth.signUp(
+        final res = await auth.signUp(
           email: _emailController.text.trim(),
           password: _passwordController.text.trim(),
-          emailRedirectTo: 'com.pilotlingo.app://login-callback',
+          emailRedirectTo: kAuthRedirectUrl,
         );
 
         if (!mounted) return;
 
+        // Si Supabase no exige confirmar el correo, ya hay sesión.
+        if (res.session != null) {
+          _irAlCopiloto();
+          return;
+        }
+
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-              'Registro enviado. Revisa tu correo si requiere confirmación.',
+              'Cuenta creada. Revisa tu correo para confirmarla y luego inicia sesión.',
             ),
           ),
         );
@@ -118,15 +215,11 @@ class _LoginScreenState extends State<LoginScreen> {
           password: _passwordController.text.trim(),
         );
 
-        if (res.user != null && mounted) {
-          Navigator.of(context).pushReplacement(
-            MaterialPageRoute(builder: (_) => const CopilotScreen()),
-          );
-        }
+        if (res.user != null) _irAlCopiloto();
       }
     } on AuthException catch (e) {
       if (mounted) {
-        setState(() => _errorMsg = e.message);
+        setState(() => _errorMsg = traducirErrorAuth(e));
       }
     } catch (e) {
       if (mounted) {
@@ -136,6 +229,136 @@ class _LoginScreenState extends State<LoginScreen> {
       if (mounted) {
         setState(() => _loading = false);
       }
+    }
+  }
+
+  Future<void> _entrarConGoogle() async {
+    if (kGoogleWebClientId.isEmpty) {
+      setState(() {
+        _errorMsg =
+            'Falta configurar Google: pega el ID de cliente Web en '
+            'kGoogleWebClientId (lib/main.dart).';
+      });
+      return;
+    }
+
+    setState(() {
+      _loading = true;
+      _errorMsg = null;
+    });
+
+    try {
+      await _asegurarGoogleIniciado();
+
+      // Muestra la ventana de Android con las cuentas de Google.
+      final cuenta = await GoogleSignIn.instance.authenticate();
+      final idToken = cuenta.authentication.idToken;
+
+      if (idToken == null) {
+        throw const AuthException('Google no devolvió el token de acceso.');
+      }
+
+      final res = await Supabase.instance.client.auth.signInWithIdToken(
+        provider: OAuthProvider.google,
+        idToken: idToken,
+      );
+
+      if (res.user != null) _irAlCopiloto();
+    } on GoogleSignInException catch (e) {
+      if (!mounted) return;
+      if (e.code == GoogleSignInExceptionCode.canceled) {
+        // La persona cerró la ventana de Google: no es un error.
+        return;
+      }
+      setState(() {
+        _errorMsg =
+            'No se pudo entrar con Google (${e.code.name}). '
+            '${e.description ?? ''}';
+      });
+    } on AuthException catch (e) {
+      if (mounted) {
+        setState(() => _errorMsg = traducirErrorAuth(e));
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _errorMsg = 'No se pudo entrar con Google: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _loading = false);
+      }
+    }
+  }
+
+  Future<void> _olvideContrasena() async {
+    final correoController = TextEditingController(
+      text: _emailController.text.trim(),
+    );
+
+    final correo = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Recuperar contraseña'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Te enviaremos un correo con un enlace. Ábrelo desde este '
+              'celular para crear una contraseña nueva.',
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: correoController,
+              keyboardType: TextInputType.emailAddress,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'Correo electrónico',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(correoController.text.trim()),
+            child: const Text('Enviar enlace'),
+          ),
+        ],
+      ),
+    );
+
+    correoController.dispose();
+    if (correo == null || correo.isEmpty || !mounted) return;
+
+    setState(() {
+      _loading = true;
+      _errorMsg = null;
+    });
+
+    try {
+      await Supabase.instance.client.auth.resetPasswordForEmail(
+        correo,
+        redirectTo: kAuthRedirectUrl,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Listo. Si el correo tiene una cuenta, te llegará el enlace en unos minutos.',
+          ),
+        ),
+      );
+    } on AuthException catch (e) {
+      if (mounted) setState(() => _errorMsg = traducirErrorAuth(e));
+    } catch (e) {
+      if (mounted) setState(() => _errorMsg = 'No se pudo enviar el correo: $e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
   }
 
@@ -150,63 +373,200 @@ class _LoginScreenState extends State<LoginScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Pilot Lingo IA — Acceso')),
-      body: Padding(
+      body: ListView(
         padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Text(
-              'Asesoría experta en tiempo real para reuniones y entrevistas multilingües.',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
-            ),
-            const SizedBox(height: 20),
-            TextField(
-              controller: _emailController,
-              keyboardType: TextInputType.emailAddress,
-              decoration: const InputDecoration(
-                labelText: 'Correo electrónico',
-                border: OutlineInputBorder(),
+        children: [
+          const Text(
+            'Asesoría experta en tiempo real para reuniones y entrevistas multilingües.',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
+          ),
+          const SizedBox(height: 24),
+          SizedBox(
+            height: 50,
+            child: OutlinedButton.icon(
+              onPressed: _loading ? null : _entrarConGoogle,
+              icon: const Text(
+                'G',
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF4285F4),
+                ),
+              ),
+              label: const Text(
+                'Continuar con Google',
+                style: TextStyle(fontSize: 16),
               ),
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _passwordController,
-              obscureText: true,
-              decoration: const InputDecoration(
-                labelText: 'Contraseña',
-                border: OutlineInputBorder(),
+          ),
+          const SizedBox(height: 20),
+          const Row(
+            children: [
+              Expanded(child: Divider()),
+              Padding(
+                padding: EdgeInsets.symmetric(horizontal: 12),
+                child: Text('o con tu correo'),
               ),
-            ),
-            if (_errorMsg != null) ...[
-              const SizedBox(height: 12),
-              Text(_errorMsg!, style: const TextStyle(color: Colors.red)),
+              Expanded(child: Divider()),
             ],
-            const SizedBox(height: 16),
-            ElevatedButton(
-              onPressed: _loading ? null : _submit,
-              child: Text(
-                _loading
-                    ? 'Procesando...'
-                    : (_isRegister ? 'Crear cuenta' : 'Iniciar sesión'),
+          ),
+          const SizedBox(height: 20),
+          TextField(
+            controller: _emailController,
+            keyboardType: TextInputType.emailAddress,
+            decoration: const InputDecoration(
+              labelText: 'Correo electrónico',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _passwordController,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'Contraseña',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          if (!_isRegister)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: _loading ? null : _olvideContrasena,
+                child: const Text('¿Olvidaste tu contraseña?'),
               ),
             ),
-            TextButton(
-              onPressed: _loading
-                  ? null
-                  : () {
-                      setState(() {
-                        _isRegister = !_isRegister;
-                        _errorMsg = null;
-                      });
-                    },
-              child: Text(
-                _isRegister
-                    ? '¿Ya tienes cuenta? Inicia sesión'
-                    : '¿No tienes cuenta? Regístrate',
-              ),
-            ),
+          if (_errorMsg != null) ...[
+            const SizedBox(height: 12),
+            Text(_errorMsg!, style: const TextStyle(color: Colors.red)),
           ],
-        ),
+          const SizedBox(height: 16),
+          ElevatedButton(
+            onPressed: _loading ? null : _submit,
+            child: Text(
+              _loading
+                  ? 'Procesando...'
+                  : (_isRegister ? 'Crear cuenta' : 'Iniciar sesión'),
+            ),
+          ),
+          TextButton(
+            onPressed: _loading
+                ? null
+                : () {
+                    setState(() {
+                      _isRegister = !_isRegister;
+                      _errorMsg = null;
+                    });
+                  },
+            child: Text(
+              _isRegister
+                  ? '¿Ya tienes cuenta? Inicia sesión'
+                  : '¿No tienes cuenta? Regístrate',
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ============================================================
+// NUEVA CONTRASEÑA (desde el enlace de recuperación)
+// ============================================================
+
+class NuevaContrasenaScreen extends StatefulWidget {
+  const NuevaContrasenaScreen({super.key});
+
+  @override
+  State<NuevaContrasenaScreen> createState() => _NuevaContrasenaScreenState();
+}
+
+class _NuevaContrasenaScreenState extends State<NuevaContrasenaScreen> {
+  final _passController = TextEditingController();
+  final _pass2Controller = TextEditingController();
+  bool _loading = false;
+  String? _errorMsg;
+
+  Future<void> _guardar() async {
+    final pass = _passController.text.trim();
+    if (pass.length < 6) {
+      setState(() => _errorMsg = 'Usa al menos 6 caracteres.');
+      return;
+    }
+    if (pass != _pass2Controller.text.trim()) {
+      setState(() => _errorMsg = 'Las contraseñas no coinciden.');
+      return;
+    }
+
+    setState(() {
+      _loading = true;
+      _errorMsg = null;
+    });
+
+    try {
+      await Supabase.instance.client.auth.updateUser(
+        UserAttributes(password: pass),
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Contraseña actualizada.')),
+      );
+      Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const CopilotScreen()),
+        (route) => false,
+      );
+    } on AuthException catch (e) {
+      if (mounted) setState(() => _errorMsg = traducirErrorAuth(e));
+    } catch (e) {
+      if (mounted) setState(() => _errorMsg = 'No se pudo guardar: $e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _passController.dispose();
+    _pass2Controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Nueva contraseña')),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          const Text('Escribe tu nueva contraseña.'),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _passController,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'Nueva contraseña',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _pass2Controller,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'Repite la contraseña',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          if (_errorMsg != null) ...[
+            const SizedBox(height: 12),
+            Text(_errorMsg!, style: const TextStyle(color: Colors.red)),
+          ],
+          const SizedBox(height: 16),
+          ElevatedButton(
+            onPressed: _loading ? null : _guardar,
+            child: Text(_loading ? 'Guardando...' : 'Guardar contraseña'),
+          ),
+        ],
       ),
     );
   }
@@ -1120,7 +1480,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
             icon: const Icon(Icons.logout),
             tooltip: 'Cerrar sesión',
             onPressed: () async {
-              await Supabase.instance.client.auth.signOut();
+              await cerrarSesionCompleta();
               if (!context.mounted) return;
               Navigator.of(context).pushAndRemoveUntil(
                 MaterialPageRoute(builder: (_) => const LoginScreen()),
