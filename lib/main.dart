@@ -1291,6 +1291,8 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
   List<Map<String, String>> _lineasBilingues = [];
   // true mientras se espera el idioma de la intervención en curso.
   bool _identificandoIdioma = false;
+  // Idioma de la conversación: se detecta una sola vez por sesión.
+  String _idiomaSesion = '';
 
   // Animación de pulso para el indicador de estado.
   late final AnimationController _pulso = AnimationController(
@@ -1679,7 +1681,9 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
     final bytes = await File(ruta).readAsBytes();
     if (bytes.isEmpty) throw Exception('El fragmento de audio está vacío.');
 
-    if (mounted) setState(() => _identificandoIdioma = true);
+    if (mounted && _idiomaSesion.isEmpty) {
+      setState(() => _identificandoIdioma = true);
+    }
 
     // Se pide la respuesta en streaming: el servidor envía una línea JSON
     // por evento (idioma, cada frase, final) para mostrarla apenas llega.
@@ -1700,6 +1704,11 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
           'notas_usuario': widget.notas,
           'documentos_contexto': widget.documentosContexto,
           'stream': true,
+          if (_idiomaSesion.isNotEmpty) 'idioma_sesion': _idiomaSesion,
+          // Para reconocer cuando el usuario lee la respuesta sugerida.
+          'sugerencia_anterior': [
+            for (final l in _lineasBilingues) l['respuesta'] ?? '',
+          ],
         });
 
       final response = await cliente
@@ -1743,22 +1752,43 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
       }
       if (!mounted) return;
 
+      // Primer contenido de una respuesta nueva: reemplaza la anterior.
+      void iniciarNueva() {
+        if (!nuevaRespuesta) return;
+        nuevaRespuesta = false;
+        _lineasBilingues = [];
+        _resumenInterlocutor = '';
+        _estrategia = '';
+        _estado = 'Respondiendo…';
+      }
+
       switch (evento['tipo']) {
         case 'idioma':
+          final idioma = (evento['idioma_detectado'] ?? '').toString();
           setState(() {
-            _idiomaDetectado = (evento['idioma_detectado'] ?? '').toString();
             _identificandoIdioma = false;
+            if (_idiomaSesion.isEmpty && idioma.isNotEmpty) {
+              _idiomaSesion = idioma;
+              _idiomaDetectado = idioma;
+            }
+          });
+          break;
+        case 'resumen':
+          setState(() {
+            iniciarNueva();
+            _resumenInterlocutor =
+                (evento['resumen_interlocutor_es'] ?? '').toString();
+          });
+          break;
+        case 'estrategia':
+          setState(() {
+            iniciarNueva();
+            _estrategia = (evento['estrategia_es'] ?? '').toString();
           });
           break;
         case 'linea':
           setState(() {
-            if (nuevaRespuesta) {
-              // Primera frase de una respuesta nueva: reemplaza la anterior.
-              nuevaRespuesta = false;
-              _lineasBilingues = [];
-              _resumenInterlocutor = '';
-              _estrategia = '';
-            }
+            iniciarNueva();
             _lineasBilingues = [
               ..._lineasBilingues,
               {
@@ -1766,14 +1796,18 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
                 'espanol': (evento['traduccion_linea_es'] ?? '').toString(),
               },
             ];
-            _estado = 'Respondiendo…';
           });
           break;
         case 'final':
           if (evento['es_accionable'] == true) {
             final finales = _convertirLineas(evento['respuesta_bilingue_lineas']);
+            final idioma = (evento['idioma_detectado'] ?? '').toString();
             setState(() {
-              _idiomaDetectado = (evento['idioma_detectado'] ?? '').toString();
+              if (_idiomaSesion.isEmpty && idioma.isNotEmpty) {
+                _idiomaSesion = idioma;
+              }
+              _idiomaDetectado =
+                  _idiomaSesion.isNotEmpty ? _idiomaSesion : idioma;
               _resumenInterlocutor =
                   (evento['resumen_interlocutor_es'] ?? '').toString();
               _estrategia = (evento['estrategia_es'] ?? '').toString();
@@ -1782,6 +1816,11 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
                   ? 'Respuesta lista. Continúo escuchando...'
                   : 'Intervención analizada.';
             });
+          } else if (evento['habla_usuario'] == true) {
+            // Era el usuario hablando: se mantiene la sugerencia en pantalla.
+            setState(
+              () => _estado = 'Hablaba el usuario: se mantiene la sugerencia.',
+            );
           } else if (!_escuchando) {
             setState(() => _estado = 'Audio recibido.');
           }
@@ -2145,6 +2184,28 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
   // El idioma se actualiza con cada intervención: mientras alguien habla
   // o se analiza, se indica para que no parezca congelado.
   Widget _contenidoIdioma() {
+    if (_idiomaSesion.isNotEmpty) {
+      return Row(
+        children: [
+          Expanded(
+            child: Text(
+              _idiomaSesion,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 17,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          const Icon(Icons.lock_outline, color: Colors.white38, size: 16),
+          const SizedBox(width: 4),
+          const Text(
+            'fijo en esta sesión',
+            style: TextStyle(color: Colors.white38, fontSize: 12),
+          ),
+        ],
+      );
+    }
     final hablando = _escuchando && _vozActiva;
     final esperando = hablando || (_analizando && _identificandoIdioma);
     if (!esperando) {
@@ -2182,11 +2243,6 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
             ),
           ),
         ),
-        if (_idiomaDetectado.isNotEmpty)
-          Text(
-            'antes: $_idiomaDetectado',
-            style: const TextStyle(color: Colors.white38, fontSize: 12),
-          ),
       ],
     );
   }
@@ -2299,6 +2355,27 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
                 icono: Icons.language,
                 contenido: _contenidoIdioma(),
               ),
+              if (_resumenInterlocutor.isNotEmpty)
+                _tarjetaOscura(
+                  titulo: 'RESUMEN DEL INTERLOCUTOR',
+                  icono: Icons.forum_outlined,
+                  contenido: Text(
+                    _resumenInterlocutor,
+                    style: const TextStyle(color: Colors.white, fontSize: 15),
+                  ),
+                ),
+              if (_estrategia.isNotEmpty)
+                _tarjetaOscura(
+                  titulo: 'ESTRATEGIA SUGERIDA',
+                  icono: Icons.lightbulb_outline,
+                  contenido: Text(
+                    _estrategia,
+                    style: const TextStyle(
+                      color: Color(0xFFFFE0A3),
+                      fontSize: 15,
+                    ),
+                  ),
+                ),
               if (_lineasBilingues.isNotEmpty)
                 _tarjetaOscura(
                   titulo:
@@ -2328,27 +2405,6 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
                         ),
                       ],
                     ],
-                  ),
-                ),
-              if (_resumenInterlocutor.isNotEmpty)
-                _tarjetaOscura(
-                  titulo: 'RESUMEN DEL INTERLOCUTOR',
-                  icono: Icons.forum_outlined,
-                  contenido: Text(
-                    _resumenInterlocutor,
-                    style: const TextStyle(color: Colors.white, fontSize: 15),
-                  ),
-                ),
-              if (_estrategia.isNotEmpty)
-                _tarjetaOscura(
-                  titulo: 'ESTRATEGIA SUGERIDA',
-                  icono: Icons.lightbulb_outline,
-                  contenido: Text(
-                    _estrategia,
-                    style: const TextStyle(
-                      color: Color(0xFFFFE0A3),
-                      fontSize: 15,
-                    ),
                   ),
                 ),
               const SizedBox(height: 8),
