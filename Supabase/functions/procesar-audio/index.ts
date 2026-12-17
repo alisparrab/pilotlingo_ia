@@ -9,13 +9,19 @@ const corsHeaders = {
 }
 
 const TIMEOUT_SUPABASE = 10000
-const TIMEOUT_GEMINI = 35000
+// Tiempo máximo de espera por modelo. El principal tiene menos margen
+// para pasar rápido al respaldo si está saturado o limitado.
+const TIMEOUT_GEMINI_PRINCIPAL = 12000
+const TIMEOUT_GEMINI_RESPALDO = 25000
 const MAX_CARACTERES_DOCUMENTOS = 1800
 
-const MODELO_PRINCIPAL = "gemini-3.8-flash"
-const MODELO_RESPALDO = "gemini-3.1-flash-lite"
+// Se pueden cambiar sin editar código con los secretos
+// GEMINI_MODELO_PRINCIPAL y GEMINI_MODELO_RESPALDO en Supabase.
+const MODELO_PRINCIPAL =
+  (Deno.env.get("GEMINI_MODELO_PRINCIPAL") || "").trim() || "gemini-3.1-flash-lite"
+const MODELO_RESPALDO =
+  (Deno.env.get("GEMINI_MODELO_RESPALDO") || "").trim() || "gemini-3.8-flash"
 
-const ERRORES_RECUPERABLES = [429, 500, 502, 503, 504]
 
 function responderJson(cuerpo: unknown, status: number): Response {
   return new Response(JSON.stringify(cuerpo), {
@@ -42,13 +48,23 @@ async function fetchConTimeout(
   }
 }
 
+// Resume el motivo de un fallo de Gemini para los registros.
+function motivoFalloGemini(status: number, data: any): string {
+  const mensaje = String(
+    data?.error?.message ?? data?.respuesta_original ?? ""
+  ).slice(0, 300)
+  const estado = data?.error?.status ? ` ${data.error.status}` : ""
+  return `HTTP ${status}${estado}${mensaje ? ` - ${mensaje}` : ""}`
+}
+
 async function solicitarGemini(
   modelo: string,
   apiKey: string,
-  requestBody: string
+  requestBody: string,
+  timeout: number
 ): Promise<{ ok: boolean; status: number; data: any; texto: string }> {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_GEMINI)
+  const timer = setTimeout(() => controller.abort(), timeout)
 
   try {
     const response = await fetch(
@@ -416,11 +432,14 @@ IMPORTANTE:
     let modeloUtilizado = ""
     let errorPrincipal = ""
 
+    const inicioPrincipal = Date.now()
+
     try {
       resultado = await solicitarGemini(
         MODELO_PRINCIPAL,
         geminiApiKey,
-        requestBody
+        requestBody,
+        TIMEOUT_GEMINI_PRINCIPAL
       )
 
       if (resultado.ok) {
@@ -430,45 +449,60 @@ IMPORTANTE:
         if (textoPrincipal) {
           modeloUtilizado = MODELO_PRINCIPAL
         } else {
-          errorPrincipal = "Gemini principal no devolvió texto válido"
+          const finishReason =
+            resultado.data.candidates?.[0]?.finishReason ??
+            resultado.data.promptFeedback?.blockReason ??
+            "desconocido"
+          errorPrincipal = `Sin texto (motivo: ${finishReason})`
           resultado = null
         }
       } else {
-        errorPrincipal = `HTTP ${resultado.status}`
-
-        if (!ERRORES_RECUPERABLES.includes(resultado.status)) {
-          return new Response(
-            JSON.stringify({
-              error: "Error en Gemini Developer API",
-              modelo: MODELO_PRINCIPAL,
-              estado_http: resultado.status,
-              detalle: resultado.data
-            }),
-            {
-              status: 502,
-              headers: { ...corsHeaders, "Content-Type": "application/json" }
-            }
-          )
-        }
-
+        // Cualquier fallo del principal (cuota, saturación, modelo
+        // inexistente) pasa al respaldo en vez de cortar la respuesta.
+        errorPrincipal = motivoFalloGemini(resultado.status, resultado.data)
         resultado = null
       }
     } catch (error) {
-      errorPrincipal =
-        error instanceof Error ? error.message : String(error)
+      const esTimeout = error instanceof Error && error.name === "AbortError"
+      errorPrincipal = esTimeout
+        ? `Timeout tras ${TIMEOUT_GEMINI_PRINCIPAL} ms`
+        : error instanceof Error ? error.message : String(error)
 
       resultado = null
+    }
+
+    const msPrincipal = Date.now() - inicioPrincipal
+
+    if (modeloUtilizado) {
+      console.log(`[GEMINI OK] ${MODELO_PRINCIPAL} en ${msPrincipal} ms`)
+    } else {
+      console.warn(
+        `[GEMINI FALLO PRINCIPAL] ${MODELO_PRINCIPAL} en ${msPrincipal} ms: ${errorPrincipal}`
+      )
     }
 
     if (!resultado || !modeloUtilizado) {
       etapa = "Activación de Gemini de respaldo"
 
       try {
+        const inicioRespaldo = Date.now()
+
         resultado = await solicitarGemini(
           MODELO_RESPALDO,
           geminiApiKey,
-          requestBody
+          requestBody,
+          TIMEOUT_GEMINI_RESPALDO
         )
+
+        const msRespaldo = Date.now() - inicioRespaldo
+
+        if (!resultado.ok) {
+          console.error(
+            `[GEMINI FALLO RESPALDO] ${MODELO_RESPALDO} en ${msRespaldo} ms: ${motivoFalloGemini(resultado.status, resultado.data)}`
+          )
+        } else {
+          console.log(`[GEMINI OK] ${MODELO_RESPALDO} (respaldo) en ${msRespaldo} ms`)
+        }
 
         if (!resultado.ok) {
           return new Response(
