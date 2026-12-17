@@ -11,8 +11,8 @@ const corsHeaders = {
 const TIMEOUT_SUPABASE = 10000
 // Tiempo máximo de espera por modelo. El principal tiene menos margen
 // para pasar rápido al respaldo si está saturado o limitado.
-const TIMEOUT_GEMINI_PRINCIPAL = 10000
-const TIMEOUT_GEMINI_RESPALDO = 25000
+const TIMEOUT_GEMINI_PRINCIPAL = 6000
+const TIMEOUT_GEMINI_RESPALDO = 10000
 const MAX_CARACTERES_DOCUMENTOS = 1800
 
 // Se pueden cambiar sin editar código con los secretos
@@ -20,7 +20,29 @@ const MAX_CARACTERES_DOCUMENTOS = 1800
 const MODELO_PRINCIPAL =
   (Deno.env.get("GEMINI_MODELO_PRINCIPAL") || "").trim() || "gemini-3.1-flash-lite"
 const MODELO_RESPALDO =
-  (Deno.env.get("GEMINI_MODELO_RESPALDO") || "").trim() || "gemini-3.8-flash"
+  (Deno.env.get("GEMINI_MODELO_RESPALDO") || "").trim() || "gemini-3.5-flash-lite"
+
+// Nivel de razonamiento interno ("thinking") de cada modelo. Para una
+// conversación en vivo conviene el mínimo: responde mucho más rápido.
+// Los Flash-Lite aceptan "minimal"; los Flash 3.x, como mínimo "low";
+// los modelos 2.5 se desactivan con thinkingBudget 0.
+// Se puede subir sin editar código con el secreto GEMINI_NIVEL_RAZONAMIENTO
+// ("minimal", "low", "medium" o "high"): más nivel, más calidad y más espera.
+const NIVEL_RAZONAMIENTO =
+  (Deno.env.get("GEMINI_NIVEL_RAZONAMIENTO") || "").trim().toLowerCase()
+
+function configuracionRazonamiento(modelo: string): Record<string, unknown> {
+  if (modelo.startsWith("gemini-2")) return { thinkingBudget: 0 }
+  if (NIVEL_RAZONAMIENTO) {
+    // gemini-3.8-flash no acepta "minimal"; su mínimo es "low".
+    if (NIVEL_RAZONAMIENTO === "minimal" && !modelo.includes("flash-lite")) {
+      return { thinkingLevel: "low" }
+    }
+    return { thinkingLevel: NIVEL_RAZONAMIENTO }
+  }
+  if (modelo.includes("flash-lite")) return { thinkingLevel: "minimal" }
+  return { thinkingLevel: "low" }
+}
 
 
 function responderJson(cuerpo: unknown, status: number): Response {
@@ -409,17 +431,20 @@ IMPORTANTE:
       })
     }
 
-    const requestBody = JSON.stringify({
-      contents: [
-        {
-          role: "user",
-          parts: partesGemini
+    const crearSolicitud = (modelo: string) =>
+      JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: partesGemini
+          }
+        ],
+        generationConfig: {
+          responseMimeType: "application/json",
+          maxOutputTokens: 1024,
+          thinkingConfig: configuracionRazonamiento(modelo)
         }
-      ],
-      generationConfig: {
-        responseMimeType: "application/json"
-      }
-    })
+      })
 
     etapa = "Solicitud a Gemini principal"
 
@@ -439,7 +464,7 @@ IMPORTANTE:
       resultado = await solicitarGemini(
         MODELO_PRINCIPAL,
         geminiApiKey,
-        requestBody,
+        crearSolicitud(MODELO_PRINCIPAL),
         TIMEOUT_GEMINI_PRINCIPAL
       )
 
@@ -491,7 +516,7 @@ IMPORTANTE:
         resultado = await solicitarGemini(
           MODELO_RESPALDO,
           geminiApiKey,
-          requestBody,
+          crearSolicitud(MODELO_RESPALDO),
           TIMEOUT_GEMINI_RESPALDO
         )
 
