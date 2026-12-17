@@ -1279,6 +1279,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
   bool _finalizando = false;
   bool _limiteAlcanzado = false;
   bool _vozActiva = false;
+  bool _analizando = false;
   int _muestrasVoz = 0;
 
   int _segundosSesion = 0;
@@ -1605,6 +1606,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
   Future<void> _procesarCola() async {
     if (_procesandoCola) return;
     _procesandoCola = true;
+    if (mounted) setState(() => _analizando = true);
     try {
       while (_colaAudio.isNotEmpty) {
         final fragmento = _colaAudio.removeFirst();
@@ -1645,6 +1647,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
       }
     } finally {
       _procesandoCola = false;
+      if (mounted) setState(() => _analizando = false);
       if (_colaAudio.isNotEmpty) _iniciarProcesamientoCola();
       if (!_escuchando && mounted && !_finalizando) {
         setState(() => _estado = 'Escucha detenida');
@@ -1983,6 +1986,24 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
                         'Límite de esta sesión: 20:00',
                         style: TextStyle(color: Colors.white60, fontSize: 12),
                       ),
+                    // Indicador mientras Gemini analiza un fragmento; la
+                    // escucha sigue activa al mismo tiempo.
+                    if (_analizando) ...[
+                      const SizedBox(height: 12),
+                      const LinearProgressIndicator(
+                        color: Color(0xFF80CBC4),
+                        backgroundColor: Color(0xFF33445F),
+                      ),
+                      const SizedBox(height: 6),
+                      const Text(
+                        'Analizando…',
+                        style: TextStyle(
+                          color: Color(0xFF80CBC4),
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
