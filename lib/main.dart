@@ -1257,7 +1257,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
   // Umbrales dBFS: los valores de amplitud de record son negativos.
   static const double _umbralInicioVozDbfs = -30.0;
   static const double _umbralContinuidadVozDbfs = -37.0;
-  static const int _silencioParaEnviarMs = 1600;
+  static const int _silencioParaEnviarMs = 1400;
   static const int _duracionMinimaVozMs = 650;
   static const int _duracionMaximaFragmentoSeg = 39;
   static const int _duracionMaximaFreeSeg = 1200;
