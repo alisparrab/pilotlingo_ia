@@ -1476,8 +1476,8 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen> {
     await recorder.start(
       const RecordConfig(
         encoder: AudioEncoder.aacLc,
-        bitRate: 64000,
-        sampleRate: 44100,
+        bitRate: 32000,
+        sampleRate: 16000,
         numChannels: 1,
         autoGain: false,
         echoCancel: true,
