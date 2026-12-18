@@ -7,12 +7,15 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart' as fp;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
+import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:record/record.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:xml/xml.dart';
 
 const String kSupabaseUrl = 'https://igjpfyvkveljaqqldwii.supabase.co';
@@ -22,6 +25,16 @@ const String kSupabasePublishableKey =
 
 const String kProcesarAudioUrl =
     'https://igjpfyvkveljaqqldwii.supabase.co/functions/v1/procesar-audio';
+
+const String kSincronizarPlanUrl =
+    'https://igjpfyvkveljaqqldwii.supabase.co/functions/v1/sincronizar-plan';
+
+// Clave PÚBLICA de RevenueCat para Google Play (empieza con "goog_").
+// Está en RevenueCat → Project settings → API keys. NO es secreta.
+// Mientras esté vacía, la pantalla de Planes avisa que falta configurarla.
+const String kRevenueCatGoogleApiKey = '';
+
+const String kPaqueteAndroid = 'com.pilotlingo.pilotlingo_ia';
 
 const int kMaxCaracteresDocumentos = 1800;
 const int kMaxMbFree = 5;
@@ -107,6 +120,11 @@ Future<void> cerrarSesionCompleta() async {
     }
   } catch (_) {
     // Si falla Google, igual cerramos la sesión en Supabase.
+  }
+  try {
+    if (_comprasConfiguradas) await Purchases.logOut();
+  } catch (_) {
+    // RevenueCat falla si ya era anónimo: no importa.
   }
   await Supabase.instance.client.auth.signOut();
 }
@@ -573,6 +591,459 @@ class _NuevaContrasenaScreenState extends State<NuevaContrasenaScreen> {
 }
 
 // ============================================================
+// PLANES Y COMPRAS (Google Play + RevenueCat)
+// ============================================================
+
+class PlanPago {
+  final String id; // ID de la suscripción en Google Play = plan_actual
+  final String nombre;
+  final int horas;
+  final bool anual;
+  final String precioReferencia; // se muestra si Google Play no responde
+
+  const PlanPago({
+    required this.id,
+    required this.nombre,
+    required this.horas,
+    required this.anual,
+    required this.precioReferencia,
+  });
+
+  /// Horas por mes, para saber si un cambio de plan es una mejora.
+  double get horasPorMes => anual ? horas / 12 : horas.toDouble();
+}
+
+// Planes aprobados el 18 de diciembre de 2026. Las horas deben coincidir
+// con las de la Edge Function sincronizar-plan.
+const List<PlanPago> kPlanesPago = [
+  PlanPago(
+    id: 'premium_mensual',
+    nombre: 'Premium Mensual',
+    horas: 15,
+    anual: false,
+    precioReferencia: 'US\$ 5,99',
+  ),
+  PlanPago(
+    id: 'premium_anual',
+    nombre: 'Premium Anual',
+    horas: 120,
+    anual: true,
+    precioReferencia: 'US\$ 39,99',
+  ),
+  PlanPago(
+    id: 'super_premium_mensual',
+    nombre: 'Super Premium Mensual',
+    horas: 80,
+    anual: false,
+    precioReferencia: 'US\$ 24,99',
+  ),
+  PlanPago(
+    id: 'super_premium_anual',
+    nombre: 'Super Premium Anual',
+    horas: 650,
+    anual: true,
+    precioReferencia: 'US\$ 199,99',
+  ),
+];
+
+PlanPago? buscarPlanPago(String? id) {
+  for (final p in kPlanesPago) {
+    if (p.id == id) return p;
+  }
+  return null;
+}
+
+String nombrePlan(String? id) {
+  if (id == null || id == 'free') return 'Free';
+  return buscarPlanPago(id)?.nombre ?? id;
+}
+
+String formatearFecha(String? iso) {
+  if (iso == null || iso.isEmpty) return '';
+  final f = DateTime.tryParse(iso)?.toLocal();
+  if (f == null) return '';
+  String dos(int n) => n.toString().padLeft(2, '0');
+  return '${dos(f.day)}/${dos(f.month)}/${f.year}';
+}
+
+bool _comprasConfiguradas = false;
+
+/// Conecta RevenueCat con el usuario de Supabase, para que cada compra
+/// quede a nombre de su id (el mismo usuario_id de usuarios_planes).
+Future<void> configurarCompras(String usuarioId) async {
+  if (kRevenueCatGoogleApiKey.isEmpty || usuarioId.isEmpty) return;
+  if (!Platform.isAndroid) return;
+
+  try {
+    if (!_comprasConfiguradas) {
+      final config = PurchasesConfiguration(kRevenueCatGoogleApiKey)
+        ..appUserID = usuarioId;
+      await Purchases.configure(config);
+      _comprasConfiguradas = true;
+    } else {
+      await Purchases.logIn(usuarioId);
+    }
+  } catch (e) {
+    debugPrint('[COMPRAS] No se pudo configurar RevenueCat: $e');
+  }
+}
+
+/// Pide al servidor que actualice usuarios_planes con lo pagado.
+Future<bool> sincronizarPlanServidor() async {
+  final token = Supabase.instance.client.auth.currentSession?.accessToken;
+  if (token == null) return false;
+
+  try {
+    final r = await http
+        .post(
+          Uri.parse(kSincronizarPlanUrl),
+          headers: {
+            'apikey': kSupabasePublishableKey,
+            'Authorization': 'Bearer $token',
+            'Content-Type': 'application/json',
+          },
+          body: '{}',
+        )
+        .timeout(const Duration(seconds: 20));
+    debugPrint('[COMPRAS] sincronizar-plan ${r.statusCode}: ${r.body}');
+    return r.statusCode == 200;
+  } catch (e) {
+    debugPrint('[COMPRAS] sincronizar-plan falló: $e');
+    return false;
+  }
+}
+
+class PlanesScreen extends StatefulWidget {
+  final Map<String, dynamic>? planData;
+
+  const PlanesScreen({super.key, required this.planData});
+
+  @override
+  State<PlanesScreen> createState() => _PlanesScreenState();
+}
+
+class _PlanesScreenState extends State<PlanesScreen> {
+  bool _cargando = true;
+  bool _comprando = false;
+  String? _aviso;
+  final Map<String, Package> _paquetes = {};
+
+  String get _planActual =>
+      (widget.planData?['plan_actual'] ?? 'free').toString().toLowerCase();
+
+  bool get _planActualEsDeTienda =>
+      (widget.planData?['suscripcion_producto'] ?? '').toString().isNotEmpty;
+
+  @override
+  void initState() {
+    super.initState();
+    _cargarProductos();
+  }
+
+  Future<void> _cargarProductos() async {
+    if (kRevenueCatGoogleApiKey.isEmpty) {
+      setState(() {
+        _cargando = false;
+        _aviso =
+            'Las compras aún no están configuradas: falta pegar la clave '
+            'de RevenueCat en kRevenueCatGoogleApiKey (lib/main.dart).';
+      });
+      return;
+    }
+
+    try {
+      await configurarCompras(
+        Supabase.instance.client.auth.currentUser?.id ?? '',
+      );
+      final ofertas = await Purchases.getOfferings();
+      final paquetes = ofertas.current?.availablePackages ?? const <Package>[];
+
+      for (final paquete in paquetes) {
+        final id = paquete.storeProduct.identifier.split(':').first;
+        if (buscarPlanPago(id) != null) _paquetes[id] = paquete;
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _cargando = false;
+        if (_paquetes.isEmpty) {
+          _aviso =
+              'Google Play todavía no muestra los planes. Revisa que estén '
+              'creados en Play Console y en la oferta actual de RevenueCat.';
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _cargando = false;
+        _aviso = 'No se pudieron cargar los planes de Google Play: $e';
+      });
+    }
+  }
+
+  Future<void> _comprar(PlanPago plan) async {
+    final paquete = _paquetes[plan.id];
+    if (paquete == null) return;
+
+    // Si ya paga otro plan, se reemplaza (Google no cobra los dos).
+    // Mejora (más horas por mes): cambia ya, con crédito del tiempo pagado.
+    // Rebaja: cambia cuando termina el periodo que ya pagó.
+    StoreProductChangeInfo? cambio;
+    final actual = buscarPlanPago(_planActual);
+    if (actual != null && actual.id != plan.id && _planActualEsDeTienda) {
+      cambio = StoreProductChangeInfo(
+        actual.id,
+        replacementMode: plan.horasPorMes > actual.horasPorMes
+            ? StoreReplacementMode.withTimeProration
+            : StoreReplacementMode.deferred,
+      );
+    }
+
+    setState(() {
+      _comprando = true;
+      _aviso = null;
+    });
+
+    try {
+      await Purchases.purchase(
+        PurchaseParams.package(paquete, productChangeInfo: cambio),
+      );
+      await sincronizarPlanServidor();
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            cambio?.replacementMode == StoreReplacementMode.deferred
+                ? 'Listo. Tu plan cambiará a ${plan.nombre} al terminar el periodo actual.'
+                : '¡Gracias! Ya tienes ${plan.nombre}.',
+          ),
+        ),
+      );
+      Navigator.of(context).pop(true);
+    } on PlatformException catch (e) {
+      final codigo = PurchasesErrorHelper.getErrorCode(e);
+      if (!mounted) return;
+      setState(() {
+        if (codigo == PurchasesErrorCode.purchaseCancelledError) {
+          _aviso = null;
+        } else if (codigo == PurchasesErrorCode.paymentPendingError) {
+          _aviso =
+              'El pago quedó pendiente. Tu plan se activará cuando Google lo confirme.';
+        } else if (codigo == PurchasesErrorCode.productAlreadyPurchasedError) {
+          _aviso = 'Ya tienes este plan. Prueba "Restaurar compras".';
+        } else {
+          _aviso = 'No se pudo completar la compra: ${e.message}';
+        }
+      });
+    } catch (e) {
+      if (mounted) setState(() => _aviso = 'No se pudo completar la compra: $e');
+    } finally {
+      if (mounted) setState(() => _comprando = false);
+    }
+  }
+
+  Future<void> _restaurar() async {
+    setState(() {
+      _comprando = true;
+      _aviso = null;
+    });
+    try {
+      await Purchases.restorePurchases();
+      await sincronizarPlanServidor();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Compras restauradas.')),
+      );
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (mounted) setState(() => _aviso = 'No se pudieron restaurar: $e');
+    } finally {
+      if (mounted) setState(() => _comprando = false);
+    }
+  }
+
+  Future<void> _gestionarSuscripcion() async {
+    final producto = _planActual;
+    final url = Uri.parse(
+      'https://play.google.com/store/account/subscriptions'
+      '?sku=$producto&package=$kPaqueteAndroid',
+    );
+    final ok = await launchUrl(url, mode: LaunchMode.externalApplication);
+    if (!ok && mounted) {
+      setState(() => _aviso = 'No se pudo abrir Google Play.');
+    }
+  }
+
+  Widget _tarjetaPlanActual() {
+    final datos = widget.planData;
+    final esFree = _planActual == 'free';
+    final total = (datos?['minutos_bolsa_totales'] as num?)?.toDouble() ?? 0;
+    final usados = (datos?['minutos_consumidos'] as num?)?.toDouble() ?? 0;
+    final restantes = (total - usados).clamp(0.0, total);
+    final vence = formatearFecha(datos?['fecha_vencimiento']?.toString());
+    final renueva = datos?['suscripcion_renueva'];
+
+    String detalle;
+    if (esFree) {
+      final sesiones = (datos?['sesiones_free_restantes'] as num?)?.toInt() ?? 0;
+      detalle = 'Te quedan $sesiones de 5 sesiones gratis de 20 minutos.';
+    } else {
+      detalle = 'Te quedan ${(restantes / 60).toStringAsFixed(1)} de '
+          '${(total / 60).toStringAsFixed(0)} horas.';
+      if (vence.isNotEmpty) {
+        detalle += renueva == false
+            ? '\nCancelado: termina el $vence.'
+            : '\nSe renueva el $vence.';
+      }
+    }
+
+    return Card(
+      color: Colors.blue.shade50,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Tu plan actual', style: TextStyle(color: Colors.black54)),
+            const SizedBox(height: 4),
+            Text(
+              nombrePlan(_planActual),
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 6),
+            Text(detalle),
+            if (!esFree && total > 0) ...[
+              const SizedBox(height: 10),
+              LinearProgressIndicator(
+                value: total == 0 ? 0 : (restantes / total).clamp(0.0, 1.0),
+                minHeight: 8,
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _tarjetaPlan(PlanPago plan) {
+    final paquete = _paquetes[plan.id];
+    final esActual = plan.id == _planActual;
+    final precio = paquete?.storeProduct.priceString ?? plan.precioReferencia;
+    final periodo = plan.anual ? 'año' : 'mes';
+
+    return Card(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: esActual ? const Color(0xFF1565C0) : Colors.black12,
+          width: esActual ? 2 : 1,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    plan.nombre,
+                    style: const TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+                if (esActual)
+                  const Chip(
+                    label: Text('Tu plan'),
+                    visualDensity: VisualDensity.compact,
+                  ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '$precio por $periodo',
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            Text(
+              '${plan.horas} horas de copiloto por $periodo'
+              '${plan.anual ? ' (se entregan todas al comprar)' : ''}',
+              style: const TextStyle(color: Colors.black54),
+            ),
+            const SizedBox(height: 10),
+            ElevatedButton(
+              onPressed: (esActual || paquete == null || _comprando)
+                  ? null
+                  : () => _comprar(plan),
+              child: Text(
+                esActual
+                    ? 'Plan actual'
+                    : (paquete == null ? 'No disponible aún' : 'Elegir este plan'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Planes')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          _tarjetaPlanActual(),
+          const SizedBox(height: 12),
+          if (_cargando)
+            const Padding(
+              padding: EdgeInsets.all(24),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else
+            for (final plan in kPlanesPago) _tarjetaPlan(plan),
+          if (_aviso != null) ...[
+            const SizedBox(height: 8),
+            Text(_aviso!, style: const TextStyle(color: Colors.red)),
+          ],
+          const SizedBox(height: 12),
+          const Text(
+            'Las suscripciones se cobran con tu cuenta de Google Play y se '
+            'renuevan automáticamente al final de cada periodo. Puedes '
+            'cancelarlas cuando quieras en Google Play; el plan sigue activo '
+            'hasta el final del periodo pagado. Las horas que no uses no se '
+            'acumulan para el periodo siguiente.',
+            style: TextStyle(fontSize: 12, color: Colors.black54),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              TextButton(
+                onPressed: (_comprando || kRevenueCatGoogleApiKey.isEmpty)
+                    ? null
+                    : _restaurar,
+                child: const Text('Restaurar compras'),
+              ),
+              if (_planActual != 'free' && _planActualEsDeTienda)
+                TextButton(
+                  onPressed: _gestionarSuscripcion,
+                  child: const Text('Gestionar suscripción'),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ============================================================
 // MODELO DE DOCUMENTO LOCAL
 // ============================================================
 
@@ -660,6 +1131,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
 
     _cargarPlanUsuario();
     _cargarDocumentosLocales();
+    configurarCompras(_userId);
   }
 
   @override
@@ -1174,7 +1646,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
   // PLAN DEL USUARIO
   // ----------------------------------------------------------
 
-  Future<void> _cargarPlanUsuario() async {
+  Future<void> _cargarPlanUsuario({bool sincronizado = false}) async {
     if (!mounted) return;
 
     if (_userId.isEmpty) {
@@ -1202,6 +1674,23 @@ class _CopilotScreenState extends State<CopilotScreen> {
       // El plan lo crea el trigger on_auth_user_created al registrarse.
       // La app solo lo lee; no puede crearlo ni modificarlo.
       if (!mounted) return;
+
+      // Si un plan pagado de la tienda aparece vencido, puede que Google
+      // ya lo haya renovado: se sincroniza una vez y se vuelve a leer.
+      final vence = DateTime.tryParse(
+        (data?['fecha_vencimiento'] ?? '').toString(),
+      );
+      final deTienda =
+          (data?['suscripcion_producto'] ?? '').toString().isNotEmpty;
+      if (!sincronizado &&
+          deTienda &&
+          vence != null &&
+          vence.isBefore(DateTime.now())) {
+        await sincronizarPlanServidor();
+        if (!mounted) return;
+        await _cargarPlanUsuario(sincronizado: true);
+        return;
+      }
 
       setState(() {
         _planData = data;
@@ -1242,7 +1731,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
           (_planData!['sesiones_free_restantes'] as num?)?.toInt() ?? 0;
 
       return 'Plan Free · Sesiones restantes: $sesiones/5 · '
-          'Duración por sesión: 20 minutos';
+          'Duración por sesión: 20 minutos · Toca para ver planes';
     }
 
     final totalMin =
@@ -1252,8 +1741,11 @@ class _CopilotScreenState extends State<CopilotScreen> {
     final restMin = (totalMin - usadosMin).clamp(0.0, totalMin);
     final horas = (restMin / 60).toStringAsFixed(1);
 
-    return 'Plan ${planActual.toUpperCase()} · '
-        'Restante: $horas horas (${restMin.toStringAsFixed(0)} min)';
+    final vence = formatearFecha(_planData!['fecha_vencimiento']?.toString());
+
+    return 'Plan ${nombrePlan(planActual)} · '
+        'Restante: $horas horas (${restMin.toStringAsFixed(0)} min)'
+        '${vence.isNotEmpty ? ' · Hasta el $vence' : ''}';
   }
 
   // ----------------------------------------------------------
@@ -1294,14 +1786,16 @@ class _CopilotScreenState extends State<CopilotScreen> {
   // PANEL DE PLANES
   // ----------------------------------------------------------
 
-  Widget _buildPanelPlanes() {
-    final planes = [
-      'Premium Mensual (\$5.99/mes - 16 horas)',
-      'Premium Anual (\$39.99/año - 192 horas)',
-      'Super Premium Mensual (\$24.99/mes - 100 horas)',
-      'Super Premium Anual (1,200 horas)',
-    ];
+  Future<void> _abrirPlanes() async {
+    final cambio = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => PlanesScreen(planData: _planData)),
+    );
+    if (!mounted) return;
+    if (cambio == true) setState(() => _mostrarPanelPlanes = false);
+    await _cargarPlanUsuario();
+  }
 
+  Widget _buildPanelPlanes() {
     return Card(
       color: Colors.amber.shade50,
       margin: const EdgeInsets.only(top: 16),
@@ -1315,17 +1809,13 @@ class _CopilotScreenState extends State<CopilotScreen> {
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 6),
-            const Text('Selecciona un plan para continuar:'),
+            const Text('Elige un plan para seguir usando el copiloto.'),
             const SizedBox(height: 12),
-            for (final label in planes) ...[
-              ElevatedButton(
-                onPressed: () {
-                  _mostrarMensaje('Seleccionaste: $label');
-                },
-                child: Text(label, textAlign: TextAlign.center),
-              ),
-              const SizedBox(height: 8),
-            ],
+            ElevatedButton.icon(
+              onPressed: _abrirPlanes,
+              icon: const Icon(Icons.workspace_premium),
+              label: const Text('Ver planes'),
+            ),
             TextButton(
               onPressed: () {
                 setState(() {
@@ -1339,6 +1829,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
       ),
     );
   }
+
 
   // ----------------------------------------------------------
   // PANEL DE DOCUMENTOS
@@ -1493,26 +1984,31 @@ class _CopilotScreenState extends State<CopilotScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: Colors.blue.shade50,
+          Material(
+            color: Colors.blue.shade50,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
               borderRadius: BorderRadius.circular(12),
-            ),
-            child: Row(
-              children: [
-                const Icon(
-                  Icons.account_balance_wallet_outlined,
-                  color: Color(0xFF1565C0),
+              onTap: _loadingPlan ? null : _abrirPlanes,
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.account_balance_wallet_outlined,
+                      color: Color(0xFF1565C0),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        _textoBarraSaldo(),
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    const Icon(Icons.chevron_right, color: Color(0xFF1565C0)),
+                  ],
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    _textoBarraSaldo(),
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
           const SizedBox(height: 18),
