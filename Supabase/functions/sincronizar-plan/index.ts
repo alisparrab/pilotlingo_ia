@@ -30,14 +30,14 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 }
 
-// Planes aprobados. La clave es el ID de la suscripción en Google
+// Planes aprobados (20 dic 2026). La clave es el ID de la suscripción en Google
 // Play Console (Monetizar → Suscripciones) y también el valor de
 // plan_actual en usuarios_planes.
 const PLANES: Record<string, { horas: number }> = {
-  premium_mensual: { horas: 15 },
-  premium_anual: { horas: 120 },
-  super_premium_mensual: { horas: 80 },
-  super_premium_anual: { horas: 650 },
+  premium_mensual: { horas: 12 },
+  premium_anual: { horas: 100 },
+  super_premium_mensual: { horas: 60 },
+  super_premium_anual: { horas: 400 },
 }
 
 function respuesta(cuerpo: unknown, status = 200): Response {
