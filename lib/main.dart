@@ -36,6 +36,13 @@ const String kRevenueCatGoogleApiKey = '';
 
 const String kPaqueteAndroid = 'com.pilotlingo.pilotlingo_ia';
 
+// Página pública de la política de privacidad (GitHub Pages del repositorio,
+// carpeta docs/). Google Play pide este enlace.
+const String kUrlPoliticaPrivacidad =
+    'https://alisparrab.github.io/pilotlingo_ia/privacidad.html';
+const String kUrlEliminarCuenta =
+    'https://alisparrab.github.io/pilotlingo_ia/eliminar-cuenta.html';
+
 const int kMaxCaracteresDocumentos = 1800;
 const int kMaxMbFree = 5;
 const int kMaxMbPago = 15;
@@ -88,10 +95,7 @@ class LingoPilotApp extends StatelessWidget {
       title: 'Pilot Lingo IA',
       navigatorKey: kNavigatorKey,
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF1565C0)),
-        useMaterial3: true,
-      ),
+      theme: temaClaroPilotLingo(),
       home: session == null ? const LoginScreen() : const CopilotScreen(),
     );
   }
@@ -183,9 +187,9 @@ class _LoginScreenState extends State<LoginScreen> {
 
   void _irAlCopiloto() {
     if (!mounted) return;
-    Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => const CopilotScreen()),
-    );
+    Navigator.of(
+      context,
+    ).pushReplacement(MaterialPageRoute(builder: (_) => const CopilotScreen()));
   }
 
   Future<void> _submit() async {
@@ -343,7 +347,8 @@ class _LoginScreenState extends State<LoginScreen> {
             child: const Text('Cancelar'),
           ),
           FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(correoController.text.trim()),
+            onPressed: () =>
+                Navigator.of(ctx).pop(correoController.text.trim()),
             child: const Text('Enviar enlace'),
           ),
         ],
@@ -374,7 +379,9 @@ class _LoginScreenState extends State<LoginScreen> {
     } on AuthException catch (e) {
       if (mounted) setState(() => _errorMsg = traducirErrorAuth(e));
     } catch (e) {
-      if (mounted) setState(() => _errorMsg = 'No se pudo enviar el correo: $e');
+      if (mounted) {
+        setState(() => _errorMsg = 'No se pudo enviar el correo: $e');
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -390,99 +397,165 @@ class _LoginScreenState extends State<LoginScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Pilot Lingo IA — Acceso')),
-      body: ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          const Text(
-            'Asesoría experta en tiempo real para reuniones y entrevistas multilingües.',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
-          ),
-          const SizedBox(height: 24),
-          SizedBox(
-            height: 50,
-            child: OutlinedButton.icon(
-              onPressed: _loading ? null : _entrarConGoogle,
-              icon: const Text(
-                'G',
+      backgroundColor: Colors.white,
+      body: SafeArea(
+        child: ListView(
+          padding: EdgeInsets.zero,
+          children: [
+            const SizedBox(height: 24),
+            Center(
+              child: Image.asset('assets/logo.png', width: 140, height: 140),
+            ),
+            const SizedBox(height: 8),
+            const Center(
+              child: Text.rich(
+                TextSpan(
+                  text: 'Pilot Lingo ',
+                  children: [
+                    TextSpan(
+                      text: 'IA',
+                      style: TextStyle(color: kColorTurquesa),
+                    ),
+                  ],
+                ),
                 style: TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF4285F4),
+                  fontSize: 28,
+                  fontWeight: FontWeight.w900,
+                  color: kColorAzulOscuro,
                 ),
               ),
-              label: const Text(
-                'Continuar con Google',
-                style: TextStyle(fontSize: 16),
+            ),
+            const SizedBox(height: 6),
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 32),
+              child: Text(
+                'Tu copiloto en tiempo real para entrevistas y reuniones en otros idiomas.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 15, color: Color(0xFF4B6575)),
               ),
             ),
-          ),
-          const SizedBox(height: 20),
-          const Row(
-            children: [
-              Expanded(child: Divider()),
-              Padding(
-                padding: EdgeInsets.symmetric(horizontal: 12),
-                child: Text('o con tu correo'),
+            const SizedBox(height: 24),
+            Container(
+              padding: const EdgeInsets.fromLTRB(20, 24, 20, 24),
+              decoration: const BoxDecoration(
+                color: kColorFondoClaro,
+                borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
               ),
-              Expanded(child: Divider()),
-            ],
-          ),
-          const SizedBox(height: 20),
-          TextField(
-            controller: _emailController,
-            keyboardType: TextInputType.emailAddress,
-            decoration: const InputDecoration(
-              labelText: 'Correo electrónico',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _passwordController,
-            obscureText: true,
-            decoration: const InputDecoration(
-              labelText: 'Contraseña',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          if (!_isRegister)
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton(
-                onPressed: _loading ? null : _olvideContrasena,
-                child: const Text('¿Olvidaste tu contraseña?'),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SizedBox(
+                    height: 54,
+                    child: OutlinedButton.icon(
+                      onPressed: _loading ? null : _entrarConGoogle,
+                      icon: const Text(
+                        'G',
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF4285F4),
+                        ),
+                      ),
+                      label: const Text(
+                        'Continuar con Google',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: kColorAzulOscuro,
+                        ),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        backgroundColor: Colors.white,
+                        side: const BorderSide(color: Color(0xFFD5E3E9)),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  const Row(
+                    children: [
+                      Expanded(child: Divider(color: Color(0xFFD5E3E9))),
+                      Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 12),
+                        child: Text(
+                          'o con tu correo',
+                          style: TextStyle(color: Color(0xFF5A7080)),
+                        ),
+                      ),
+                      Expanded(child: Divider(color: Color(0xFFD5E3E9))),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+                  TextField(
+                    controller: _emailController,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: const InputDecoration(
+                      labelText: 'Correo electrónico',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _passwordController,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: 'Contraseña'),
+                  ),
+                  if (!_isRegister)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        onPressed: _loading ? null : _olvideContrasena,
+                        child: const Text('¿Olvidaste tu contraseña?'),
+                      ),
+                    ),
+                  if (_errorMsg != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      _errorMsg!,
+                      style: const TextStyle(color: Color(0xFFC0392B)),
+                    ),
+                  ],
+                  const SizedBox(height: 16),
+                  BotonPrincipalVerde(
+                    texto: _loading
+                        ? 'Procesando...'
+                        : (_isRegister ? 'Crear cuenta' : 'Iniciar sesión'),
+                    icono: _isRegister ? Icons.person_add_alt : Icons.login,
+                    onPressed: _loading ? null : _submit,
+                  ),
+                  const SizedBox(height: 8),
+                  TextButton(
+                    onPressed: _loading
+                        ? null
+                        : () {
+                            setState(() {
+                              _isRegister = !_isRegister;
+                              _errorMsg = null;
+                            });
+                          },
+                    child: Text(
+                      _isRegister
+                          ? '¿Ya tienes cuenta? Inicia sesión'
+                          : '¿No tienes cuenta? Regístrate',
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  TextButton(
+                    onPressed: () => launchUrl(
+                      Uri.parse(kUrlPoliticaPrivacidad),
+                      mode: LaunchMode.externalApplication,
+                    ),
+                    child: const Text(
+                      'Política de privacidad',
+                      style: TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                ],
               ),
             ),
-          if (_errorMsg != null) ...[
-            const SizedBox(height: 12),
-            Text(_errorMsg!, style: const TextStyle(color: Colors.red)),
           ],
-          const SizedBox(height: 16),
-          ElevatedButton(
-            onPressed: _loading ? null : _submit,
-            child: Text(
-              _loading
-                  ? 'Procesando...'
-                  : (_isRegister ? 'Crear cuenta' : 'Iniciar sesión'),
-            ),
-          ),
-          TextButton(
-            onPressed: _loading
-                ? null
-                : () {
-                    setState(() {
-                      _isRegister = !_isRegister;
-                      _errorMsg = null;
-                    });
-                  },
-            child: Text(
-              _isRegister
-                  ? '¿Ya tienes cuenta? Inicia sesión'
-                  : '¿No tienes cuenta? Regístrate',
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -526,9 +599,9 @@ class _NuevaContrasenaScreenState extends State<NuevaContrasenaScreen> {
         UserAttributes(password: pass),
       );
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Contraseña actualizada.')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Contraseña actualizada.')));
       Navigator.of(context).pushAndRemoveUntil(
         MaterialPageRoute(builder: (_) => const CopilotScreen()),
         (route) => false,
@@ -613,36 +686,36 @@ class PlanPago {
   double get horasPorMes => anual ? horas / 12 : horas.toDouble();
 }
 
-// Planes aprobados el 18 de diciembre de 2026. Las horas deben coincidir
+// Planes aprobados el 20 de diciembre de 2026. Las horas deben coincidir
 // con las de la Edge Function sincronizar-plan.
 const List<PlanPago> kPlanesPago = [
   PlanPago(
     id: 'premium_mensual',
     nombre: 'Premium Mensual',
-    horas: 15,
+    horas: 12,
     anual: false,
     precioReferencia: 'US\$ 5,99',
   ),
   PlanPago(
     id: 'premium_anual',
     nombre: 'Premium Anual',
-    horas: 120,
+    horas: 100,
     anual: true,
-    precioReferencia: 'US\$ 39,99',
+    precioReferencia: 'US\$ 44,99',
   ),
   PlanPago(
     id: 'super_premium_mensual',
     nombre: 'Super Premium Mensual',
-    horas: 80,
+    horas: 60,
     anual: false,
-    precioReferencia: 'US\$ 24,99',
+    precioReferencia: 'US\$ 25,99',
   ),
   PlanPago(
     id: 'super_premium_anual',
     nombre: 'Super Premium Anual',
-    horas: 650,
+    horas: 400,
     anual: true,
-    precioReferencia: 'US\$ 199,99',
+    precioReferencia: 'US\$ 155,99',
   ),
 ];
 
@@ -828,8 +901,7 @@ class _PlanesScreenState extends State<PlanesScreen> {
         if (codigo == PurchasesErrorCode.purchaseCancelledError) {
           _aviso = null;
         } else if (codigo == PurchasesErrorCode.paymentPendingError) {
-          _aviso =
-              'El pago quedó pendiente. Tu plan se activará cuando Google lo confirme.';
+          _aviso = 'El pago quedó pendiente. Tu plan se activará cuando Google lo confirme.';
         } else if (codigo == PurchasesErrorCode.productAlreadyPurchasedError) {
           _aviso = 'Ya tienes este plan. Prueba "Restaurar compras".';
         } else {
@@ -837,7 +909,9 @@ class _PlanesScreenState extends State<PlanesScreen> {
         }
       });
     } catch (e) {
-      if (mounted) setState(() => _aviso = 'No se pudo completar la compra: $e');
+      if (mounted) {
+        setState(() => _aviso = 'No se pudo completar la compra: $e');
+      }
     } finally {
       if (mounted) setState(() => _comprando = false);
     }
@@ -852,9 +926,8 @@ class _PlanesScreenState extends State<PlanesScreen> {
       await Purchases.restorePurchases();
       await sincronizarPlanServidor();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Compras restauradas.')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Compras restauradas.')));
       Navigator.of(context).pop(true);
     } catch (e) {
       if (mounted) setState(() => _aviso = 'No se pudieron restaurar: $e');
@@ -886,10 +959,12 @@ class _PlanesScreenState extends State<PlanesScreen> {
 
     String detalle;
     if (esFree) {
-      final sesiones = (datos?['sesiones_free_restantes'] as num?)?.toInt() ?? 0;
+      final sesiones =
+          (datos?['sesiones_free_restantes'] as num?)?.toInt() ?? 0;
       detalle = 'Te quedan $sesiones de 5 sesiones gratis de 20 minutos.';
     } else {
-      detalle = 'Te quedan ${(restantes / 60).toStringAsFixed(1)} de '
+      detalle =
+          'Te quedan ${(restantes / 60).toStringAsFixed(1)} de '
           '${(total / 60).toStringAsFixed(0)} horas.';
       if (vence.isNotEmpty) {
         detalle += renueva == false
@@ -905,7 +980,10 @@ class _PlanesScreenState extends State<PlanesScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('Tu plan actual', style: TextStyle(color: Colors.black54)),
+            const Text(
+              'Tu plan actual',
+              style: TextStyle(color: Colors.black54),
+            ),
             const SizedBox(height: 4),
             Text(
               nombrePlan(_planActual),
@@ -982,7 +1060,9 @@ class _PlanesScreenState extends State<PlanesScreen> {
               child: Text(
                 esActual
                     ? 'Plan actual'
-                    : (paquete == null ? 'No disponible aún' : 'Elegir este plan'),
+                    : (paquete == null
+                          ? 'No disponible aún'
+                          : 'Elegir este plan'),
               ),
             ),
           ],
@@ -1151,11 +1231,14 @@ FaqItem? buscarFaqCoincidente(String transcripcion, List<FaqItem> faq) {
   return mejorPuntaje >= kUmbralCoincidenciaFaq ? mejor : null;
 }
 
-/// Pide al servidor las 10 preguntas frecuentes de la sesión.
-Future<List<FaqItem>?> solicitarPreguntasFrecuentes({
-  required String contexto,
-  required String notas,
-  required String documentos,
+// Máximo de preguntas en el Ensayo rápido, contando las agregadas a mano.
+const int kMaxPreguntasFaq = 20;
+
+/// Llama a procesar-audio con una acción corta (sin audio) y devuelve el
+/// JSON de respuesta, o null si algo falla.
+Future<Map<String, dynamic>?> llamarAccionCopiloto(
+  Map<String, dynamic> cuerpo, {
+  Duration espera = const Duration(seconds: 45),
 }) async {
   final sesion = Supabase.instance.client.auth.currentSession;
   if (sesion == null) return null;
@@ -1169,41 +1252,106 @@ Future<List<FaqItem>?> solicitarPreguntasFrecuentes({
             'apikey': kSupabasePublishableKey,
             'Authorization': 'Bearer ${sesion.accessToken}',
           },
-          body: jsonEncode({
-            'accion': 'preparar_faq',
-            'usuario_id': sesion.user.id,
-            'contexto': contexto,
-            'notas_usuario': notas,
-            'documentos_contexto': documentos,
-          }),
+          body: jsonEncode({'usuario_id': sesion.user.id, ...cuerpo}),
         )
-        .timeout(const Duration(seconds: 45));
+        .timeout(espera);
 
     if (r.statusCode != 200) {
-      debugPrint('[FAQ] servidor ${r.statusCode}: ${r.body}');
+      debugPrint('[${cuerpo['accion']}] servidor ${r.statusCode}: ${r.body}');
       return null;
     }
     final data = jsonDecode(r.body);
-    final lista = data is Map ? data['preguntas'] : null;
-    if (lista is! List) return null;
-    return [
-      for (final q in lista)
-        if (q is Map) FaqItem.fromServidor(Map<String, dynamic>.from(q)),
-    ];
+    return data is Map ? Map<String, dynamic>.from(data) : null;
   } catch (e) {
-    debugPrint('[FAQ] falló: $e');
+    debugPrint('[${cuerpo['accion']}] falló: $e');
     return null;
   }
+}
+
+/// Pide al servidor las 10 preguntas frecuentes de la sesión y el idioma
+/// de la conversación (según las notas).
+Future<({List<FaqItem> preguntas, String idioma})?>
+solicitarPreguntasFrecuentes({
+  required String contexto,
+  required String notas,
+  required String documentos,
+}) async {
+  final data = await llamarAccionCopiloto({
+    'accion': 'preparar_faq',
+    'contexto': contexto,
+    'notas_usuario': notas,
+    'documentos_contexto': documentos,
+  });
+  final lista = data?['preguntas'];
+  if (lista is! List) return null;
+  return (
+    preguntas: [
+      for (final q in lista)
+        if (q is Map) FaqItem.fromServidor(Map<String, dynamic>.from(q)),
+    ],
+    idioma: (data?['idioma'] ?? '').toString().trim(),
+  );
 }
 
 // ------------------------------------------------------------
 // ENSAYO RÁPIDO: ver y editar las preguntas antes de empezar
 // ------------------------------------------------------------
 
+/// Un campo editable del ensayo con su controlador y su foco.
+class _CampoEnsayo {
+  final TextEditingController control;
+  final FocusNode foco = FocusNode();
+  String ultimoValor; // valor al entrar al campo (para saber si cambió)
+  bool traduciendo = false;
+
+  _CampoEnsayo(String valor)
+    : control = TextEditingController(text: valor),
+      ultimoValor = valor;
+
+  void liberar() {
+    control.dispose();
+    foco.dispose();
+  }
+}
+
+/// Los campos de una pregunta del ensayo.
+class _CamposPregunta {
+  final _CampoEnsayo pregunta;
+  final _CampoEnsayo estrategia;
+  final List<_CampoEnsayo> respuestas;
+  final List<_CampoEnsayo> espanol;
+
+  _CamposPregunta(FaqItem item)
+    : pregunta = _CampoEnsayo(item.pregunta),
+      estrategia = _CampoEnsayo(item.estrategiaEs),
+      respuestas = [
+        for (final l in item.lineas) _CampoEnsayo(l['respuesta'] ?? ''),
+      ],
+      espanol = [for (final l in item.lineas) _CampoEnsayo(l['espanol'] ?? '')];
+
+  Iterable<_CampoEnsayo> get todos => [
+    pregunta,
+    estrategia,
+    ...respuestas,
+    ...espanol,
+  ];
+}
+
 class EnsayoRapidoScreen extends StatefulWidget {
   final List<FaqItem> faq;
+  final String idioma; // idioma de la conversación ('' si no se sabe)
+  final String contexto;
+  final String notas;
+  final String documentos;
 
-  const EnsayoRapidoScreen({super.key, required this.faq});
+  const EnsayoRapidoScreen({
+    super.key,
+    required this.faq,
+    required this.idioma,
+    required this.contexto,
+    required this.notas,
+    required this.documentos,
+  });
 
   @override
   State<EnsayoRapidoScreen> createState() => _EnsayoRapidoScreenState();
@@ -1211,15 +1359,207 @@ class EnsayoRapidoScreen extends StatefulWidget {
 
 class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
   late final List<FaqItem> _faq = [for (final f in widget.faq) f.copia()];
+  final List<_CamposPregunta> _campos = [];
+  final Set<Future<void>> _pendientes = {};
+  bool _agregando = false;
+  bool _guardando = false;
 
-  Widget _campo({
-    required String valor,
-    required ValueChanged<String> onChanged,
+  String get _idioma => widget.idioma.isEmpty ? 'inglés' : widget.idioma;
+
+  @override
+  void initState() {
+    super.initState();
+    for (final item in _faq) {
+      _campos.add(_crearCampos(item));
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final c in _campos) {
+      for (final campo in c.todos) {
+        campo.liberar();
+      }
+    }
+    super.dispose();
+  }
+
+  _CamposPregunta _crearCampos(FaqItem item) {
+    final c = _CamposPregunta(item);
+
+    // La pregunta: al salir, se actualiza su versión en español.
+    _alSalir(c.pregunta, (texto) async {
+      item.pregunta = texto;
+      final es = await _traducir(c.pregunta, texto, 'español');
+      if (es != null) item.preguntaEs = es;
+    });
+    _alSalir(c.estrategia, (texto) async => item.estrategiaEs = texto);
+
+    for (int i = 0; i < item.lineas.length; i++) {
+      final respuesta = c.respuestas[i];
+      final espanol = c.espanol[i];
+
+      // Se editó la frase en el idioma de la conversación -> español.
+      _alSalir(respuesta, (texto) async {
+        item.lineas[i]['respuesta'] = texto;
+        final es = await _traducir(espanol, texto, 'español');
+        if (es != null) {
+          item.lineas[i]['espanol'] = es;
+          espanol.control.text = es;
+          espanol.ultimoValor = es;
+        }
+      });
+
+      // Se editó la traducción al español -> idioma de la conversación.
+      _alSalir(espanol, (texto) async {
+        item.lineas[i]['espanol'] = texto;
+        final ext = await _traducir(respuesta, texto, _idioma);
+        if (ext != null) {
+          item.lineas[i]['respuesta'] = ext;
+          respuesta.control.text = ext;
+          respuesta.ultimoValor = ext;
+        }
+      });
+    }
+    return c;
+  }
+
+  /// Ejecuta [alCambiar] cuando la persona sale del campo y el texto cambió.
+  void _alSalir(_CampoEnsayo campo, Future<void> Function(String) alCambiar) {
+    campo.foco.addListener(() {
+      if (campo.foco.hasFocus) return;
+      final texto = campo.control.text.trim();
+      if (texto.isEmpty || texto == campo.ultimoValor.trim()) return;
+      campo.ultimoValor = texto;
+      final tarea = alCambiar(texto);
+      _pendientes.add(tarea);
+      tarea.whenComplete(() => _pendientes.remove(tarea));
+    });
+  }
+
+  /// Traduce [texto] al [destino] mostrando "Traduciendo…" en [campoDestino].
+  Future<String?> _traducir(
+    _CampoEnsayo campoDestino,
+    String texto,
+    String destino,
+  ) async {
+    if (mounted) setState(() => campoDestino.traduciendo = true);
+    final data = await llamarAccionCopiloto({
+      'accion': 'traducir',
+      'texto': texto,
+      'idioma_destino': destino,
+    }, espera: const Duration(seconds: 30));
+    final traduccion = (data?['traduccion'] ?? '').toString().trim();
+    if (!mounted) return traduccion.isEmpty ? null : traduccion;
+    setState(() => campoDestino.traduciendo = false);
+    if (traduccion.isEmpty) {
+      _aviso('No se pudo traducir. Puedes editar la traducción a mano.');
+      return null;
+    }
+    return traduccion;
+  }
+
+  void _aviso(String texto) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(texto)));
+  }
+
+  Future<void> _agregarPregunta() async {
+    if (_faq.length >= kMaxPreguntasFaq) {
+      _aviso('Ya tienes $kMaxPreguntasFaq preguntas, el máximo permitido.');
+      return;
+    }
+
+    final control = TextEditingController();
+    final pregunta = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Agregar pregunta'),
+        content: TextField(
+          controller: control,
+          autofocus: true,
+          minLines: 1,
+          maxLines: 3,
+          maxLength: 300,
+          textCapitalization: TextCapitalization.sentences,
+          decoration: const InputDecoration(
+            hintText: 'Escríbela en español o en el idioma de la conversación',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancelar'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(control.text.trim()),
+            child: const Text('Preparar respuesta'),
+          ),
+        ],
+      ),
+    );
+    control.dispose();
+    if (pregunta == null || pregunta.isEmpty || !mounted) return;
+
+    setState(() => _agregando = true);
+    final data = await llamarAccionCopiloto({
+      'accion': 'responder_pregunta',
+      'pregunta': pregunta,
+      'idioma_conversacion': widget.idioma,
+      'contexto': widget.contexto,
+      'notas_usuario': widget.notas,
+      'documentos_contexto': widget.documentos,
+    });
+    if (!mounted) return;
+
+    final item = data == null ? null : FaqItem.fromServidor(data);
+    setState(() {
+      _agregando = false;
+      if (item != null && item.pregunta.isNotEmpty && item.lineas.isNotEmpty) {
+        _faq.add(item);
+        _campos.add(_crearCampos(item));
+      }
+    });
+    _aviso(
+      item != null && item.lineas.isNotEmpty
+          ? 'Pregunta agregada al final de la lista.'
+          : 'No se pudo preparar la respuesta. Intenta de nuevo.',
+    );
+  }
+
+  Future<void> _guardar() async {
+    FocusScope.of(context).unfocus();
+    setState(() => _guardando = true);
+    // Espera un instante a que arranquen las traducciones del último campo.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    while (_pendientes.isNotEmpty) {
+      await Future.wait(_pendientes.toList());
+    }
+    if (!mounted) return;
+    // Guarda también lo escrito aunque no se haya salido del campo.
+    for (int k = 0; k < _faq.length; k++) {
+      final item = _faq[k];
+      final c = _campos[k];
+      item.pregunta = c.pregunta.control.text.trim();
+      item.estrategiaEs = c.estrategia.control.text.trim();
+      for (int i = 0; i < item.lineas.length; i++) {
+        item.lineas[i]['respuesta'] = c.respuestas[i].control.text.trim();
+        item.lineas[i]['espanol'] = c.espanol[i].control.text.trim();
+      }
+    }
+    Navigator.of(context).pop(_faq);
+  }
+
+  Widget _campo(
+    _CampoEnsayo campo, {
     required String etiqueta,
     TextStyle? estilo,
+    ValueChanged<String>? onChanged,
   }) {
-    return TextFormField(
-      initialValue: valor,
+    return TextField(
+      controller: campo.control,
+      focusNode: campo.foco,
       onChanged: onChanged,
       minLines: 1,
       maxLines: 4,
@@ -1227,27 +1567,30 @@ class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
       decoration: InputDecoration(
         labelText: etiqueta,
         isDense: true,
-        filled: true,
-        fillColor: const Color(0xFFF8FBFC),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: Color(0xFFD5E3E9)),
-        ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: Color(0xFFD5E3E9)),
-        ),
+        helperText: campo.traduciendo ? 'Traduciendo…' : null,
+        suffixIcon: campo.traduciendo
+            ? const Padding(
+                padding: EdgeInsets.all(12),
+                child: SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              )
+            : null,
       ),
     );
   }
 
-  Widget _tarjeta(int indice, FaqItem item) {
+  Widget _tarjeta(int indice) {
+    final item = _faq[indice];
+    final c = _campos[indice];
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFE3ECF0)),
+        border: Border.all(color: kColorBorde),
       ),
       child: Theme(
         data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
@@ -1267,7 +1610,7 @@ class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
             ),
           ),
           title: Text(
-            item.pregunta,
+            c.pregunta.control.text,
             style: const TextStyle(
               fontWeight: FontWeight.w700,
               color: kColorAzulOscuro,
@@ -1277,34 +1620,28 @@ class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
               ? null
               : Text(
                   item.preguntaEs,
-                  style: const TextStyle(fontSize: 13, color: Color(0xFF5A7080)),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    color: Color(0xFF5A7080),
+                  ),
                 ),
           children: [
             _campo(
-              valor: item.pregunta,
+              c.pregunta,
               etiqueta: 'Pregunta del interlocutor',
-              onChanged: (v) => item.pregunta = v,
+              onChanged: (_) => setState(() {}),
             ),
             const SizedBox(height: 10),
-            _campo(
-              valor: item.estrategiaEs,
-              etiqueta: 'Estrategia',
-              onChanged: (v) => item.estrategiaEs = v,
-            ),
+            _campo(c.estrategia, etiqueta: 'Estrategia'),
             for (int i = 0; i < item.lineas.length; i++) ...[
               const SizedBox(height: 14),
               _campo(
-                valor: item.lineas[i]['respuesta'] ?? '',
-                etiqueta: 'Respuesta ${i + 1}',
+                c.respuestas[i],
+                etiqueta: 'Respuesta ${i + 1} ($_idioma)',
                 estilo: const TextStyle(fontWeight: FontWeight.w600),
-                onChanged: (v) => item.lineas[i]['respuesta'] = v,
               ),
               const SizedBox(height: 6),
-              _campo(
-                valor: item.lineas[i]['espanol'] ?? '',
-                etiqueta: 'Traducción ${i + 1}',
-                onChanged: (v) => item.lineas[i]['espanol'] = v,
-              ),
+              _campo(c.espanol[i], etiqueta: 'Traducción ${i + 1} (español)'),
             ],
           ],
         ),
@@ -1314,32 +1651,47 @@ class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final lleno = _faq.length >= kMaxPreguntasFaq;
     return Scaffold(
-      backgroundColor: kColorFondoClaro,
-      appBar: AppBar(
-        backgroundColor: kColorFondoClaro,
-        foregroundColor: kColorAzulOscuro,
-        title: const Text(
-          'Ensayo rápido',
-          style: TextStyle(fontWeight: FontWeight.w800),
-        ),
-      ),
+      appBar: AppBar(title: const Text('Ensayo rápido')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
         children: [
           const Text(
             'Estas son las preguntas que probablemente te harán. Léelas en '
-            'voz alta para ensayar y toca cualquiera para editarla. Si en '
-            'vivo te hacen una parecida, verás su respuesta al instante.',
+            'voz alta para ensayar y toca cualquiera para editarla. Si cambias '
+            'una respuesta, su traducción se actualiza al salir del recuadro '
+            '(y al revés). Si en vivo te hacen una parecida, verás su '
+            'respuesta al instante.',
             style: TextStyle(color: Color(0xFF4B6575), height: 1.4),
           ),
           const SizedBox(height: 14),
-          for (int i = 0; i < _faq.length; i++) _tarjeta(i, _faq[i]),
-          const SizedBox(height: 8),
+          for (int i = 0; i < _faq.length; i++) _tarjeta(i),
+          const SizedBox(height: 4),
+          OutlinedButton.icon(
+            onPressed: (_agregando || lleno || _guardando)
+                ? null
+                : _agregarPregunta,
+            icon: _agregando
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.add),
+            label: Text(
+              _agregando
+                  ? 'Preparando respuesta…'
+                  : lleno
+                  ? 'Máximo $kMaxPreguntasFaq preguntas'
+                  : 'Agregar pregunta (${_faq.length}/$kMaxPreguntasFaq)',
+            ),
+          ),
+          const SizedBox(height: 12),
           BotonPrincipalVerde(
-            texto: 'Guardar cambios',
+            texto: _guardando ? 'Guardando…' : 'Guardar cambios',
             icono: Icons.check,
-            onPressed: () => Navigator.of(context).pop(_faq),
+            onPressed: (_guardando || _agregando) ? null : _guardar,
           ),
         ],
       ),
@@ -1358,6 +1710,77 @@ const Color kColorVerde = Color(0xFF81D130);
 const Color kColorVerdeSombra = Color(0xFF5FA31C);
 const Color kColorFondoClaro = Color(0xFFF4F8FA);
 const Color kColorBorde = Color(0xFFE3ECF0);
+
+/// Tema claro de la app (todas las pantallas menos la de en vivo).
+ThemeData temaClaroPilotLingo() {
+  final bordeCampo = OutlineInputBorder(
+    borderRadius: BorderRadius.circular(12),
+    borderSide: const BorderSide(color: Color(0xFFD5E3E9)),
+  );
+  return ThemeData(
+    useMaterial3: true,
+    colorScheme: ColorScheme.fromSeed(
+      seedColor: kColorTurquesa,
+      primary: kColorTurquesaTexto,
+      surface: Colors.white,
+    ),
+    scaffoldBackgroundColor: kColorFondoClaro,
+    appBarTheme: const AppBarTheme(
+      backgroundColor: kColorFondoClaro,
+      foregroundColor: kColorAzulOscuro,
+      elevation: 0,
+      scrolledUnderElevation: 0,
+      centerTitle: false,
+      titleTextStyle: TextStyle(
+        fontSize: 20,
+        fontWeight: FontWeight.w800,
+        color: kColorAzulOscuro,
+      ),
+    ),
+    cardTheme: CardThemeData(
+      color: Colors.white,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: const BorderSide(color: kColorBorde),
+      ),
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: const Color(0xFFF8FBFC),
+      border: bordeCampo,
+      enabledBorder: bordeCampo,
+      focusedBorder: bordeCampo.copyWith(
+        borderSide: const BorderSide(color: kColorTurquesa, width: 1.6),
+      ),
+    ),
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        backgroundColor: kColorVerde,
+        foregroundColor: kColorAzulOscuro,
+        elevation: 0,
+        minimumSize: const Size(64, 48),
+        textStyle: const TextStyle(fontWeight: FontWeight.w800),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: kColorTurquesaTexto,
+        minimumSize: const Size(64, 48),
+        side: const BorderSide(color: kColorTurquesa, width: 1.5),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(foregroundColor: kColorTurquesaTexto),
+    ),
+    snackBarTheme: const SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: kColorAzulOscuro,
+    ),
+  );
+}
 
 class BotonPrincipalVerde extends StatelessWidget {
   final String texto;
@@ -1399,6 +1822,250 @@ class BotonPrincipalVerde extends StatelessWidget {
             borderRadius: BorderRadius.circular(18),
           ),
         ),
+      ),
+    );
+  }
+}
+
+// ============================================================
+// MI CUENTA (con Eliminar cuenta, obligatorio en Google Play)
+// ============================================================
+
+const String kEliminarCuentaUrl =
+    'https://igjpfyvkveljaqqldwii.supabase.co/functions/v1/eliminar-cuenta';
+
+class MiCuentaScreen extends StatefulWidget {
+  final Map<String, dynamic>? planData;
+
+  const MiCuentaScreen({super.key, required this.planData});
+
+  @override
+  State<MiCuentaScreen> createState() => _MiCuentaScreenState();
+}
+
+class _MiCuentaScreenState extends State<MiCuentaScreen> {
+  bool _eliminando = false;
+
+  String get _plan =>
+      (widget.planData?['plan_actual'] ?? 'free').toString().toLowerCase();
+
+  void _aviso(String texto) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(texto)));
+  }
+
+  void _irAlInicio() {
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const LoginScreen()),
+      (route) => false,
+    );
+  }
+
+  Future<void> _abrir(String url) async {
+    final ok = await launchUrl(
+      Uri.parse(url),
+      mode: LaunchMode.externalApplication,
+    );
+    if (!ok && mounted) _aviso('No se pudo abrir el enlace.');
+  }
+
+  Future<void> _cerrarSesion() async {
+    await cerrarSesionCompleta();
+    if (mounted) _irAlInicio();
+  }
+
+  Future<void> _confirmarEliminar() async {
+    final tienePago = _plan != 'free';
+    final confirmado = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('¿Eliminar tu cuenta?'),
+        content: Text(
+          'Se borrarán para siempre tu cuenta, tu plan, tus minutos y los '
+          'documentos guardados en este teléfono. No se puede deshacer.'
+          '${tienePago ? '\n\nImportante: eliminar la cuenta NO cancela tu '
+                    'suscripción de Google Play. Cancélala antes en '
+                    '"Gestionar suscripción" para que no te sigan cobrando.' : ''}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(foregroundColor: Colors.red.shade700),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Eliminar para siempre'),
+          ),
+        ],
+      ),
+    );
+    if (confirmado == true) await _eliminarCuenta();
+  }
+
+  Future<void> _eliminarCuenta() async {
+    final sesion = Supabase.instance.client.auth.currentSession;
+    if (sesion == null) return _irAlInicio();
+
+    setState(() => _eliminando = true);
+    try {
+      final r = await http
+          .post(
+            Uri.parse(kEliminarCuentaUrl),
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': kSupabasePublishableKey,
+              'Authorization': 'Bearer ${sesion.accessToken}',
+            },
+            body: '{}',
+          )
+          .timeout(const Duration(seconds: 30));
+
+      if (r.statusCode != 200) {
+        debugPrint('[ELIMINAR] ${r.statusCode}: ${r.body}');
+        throw Exception('servidor ${r.statusCode}');
+      }
+
+      // Documentos guardados solo en este teléfono.
+      try {
+        final base = await getApplicationSupportDirectory();
+        final carpeta = Directory(
+          '${base.path}/PilotLingoIA/${sesion.user.id}',
+        );
+        if (await carpeta.exists()) await carpeta.delete(recursive: true);
+      } catch (e) {
+        debugPrint('[ELIMINAR] documentos locales: $e');
+      }
+
+      await cerrarSesionCompleta();
+      if (!mounted) return;
+      _aviso('Tu cuenta fue eliminada.');
+      _irAlInicio();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _eliminando = false);
+      _aviso(
+        'No se pudo eliminar la cuenta. Revisa tu conexión e intenta de nuevo.',
+      );
+    }
+  }
+
+  Widget _fila(
+    IconData icono,
+    String texto,
+    VoidCallback? alTocar, {
+    Color? color,
+  }) {
+    return ListTile(
+      leading: Icon(icono, color: color ?? kColorTurquesaTexto),
+      title: Text(
+        texto,
+        style: TextStyle(
+          color: color ?? kColorAzulOscuro,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      trailing: const Icon(Icons.chevron_right, color: Color(0xFF9AB0BC)),
+      onTap: _eliminando ? null : alTocar,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final usuario = Supabase.instance.client.auth.currentUser;
+    final correo = usuario?.email ?? '';
+    final esGoogle =
+        (usuario?.appMetadata['provider'] ?? '').toString() == 'google';
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Mi cuenta')),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+        children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: [
+                  Image.asset('assets/logo.png', width: 56, height: 56),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          correo,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w700,
+                            color: kColorAzulOscuro,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'Plan ${nombrePlan(_plan)}'
+                          '${esGoogle ? ' · Cuenta de Google' : ''}',
+                          style: const TextStyle(color: Color(0xFF5A7080)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Column(
+              children: [
+                _fila(
+                  Icons.workspace_premium_outlined,
+                  'Ver planes',
+                  () => Navigator.of(context).pop('planes'),
+                ),
+                if (_plan != 'free')
+                  _fila(
+                    Icons.credit_card,
+                    'Gestionar suscripción',
+                    () => _abrir(
+                      'https://play.google.com/store/account/subscriptions'
+                      '?sku=$_plan&package=$kPaqueteAndroid',
+                    ),
+                  ),
+                _fila(
+                  Icons.privacy_tip_outlined,
+                  'Política de privacidad',
+                  () => _abrir(kUrlPoliticaPrivacidad),
+                ),
+                _fila(Icons.logout, 'Cerrar sesión', _cerrarSesion),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: _eliminando
+                ? const Padding(
+                    padding: EdgeInsets.all(18),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        SizedBox(width: 14),
+                        Text('Eliminando tu cuenta…'),
+                      ],
+                    ),
+                  )
+                : _fila(
+                    Icons.delete_forever_outlined,
+                    'Eliminar cuenta',
+                    _confirmarEliminar,
+                    color: Colors.red.shade700,
+                  ),
+          ),
+        ],
       ),
     );
   }
@@ -1484,6 +2151,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
 
   // Preguntas frecuentes de esta sesión (se preparan una vez).
   List<FaqItem> _faq = [];
+  String _faqIdioma = '';
   String? _faqFirma;
   bool _preparandoFaq = false;
 
@@ -2046,8 +2714,9 @@ class _CopilotScreenState extends State<CopilotScreen> {
       final vence = DateTime.tryParse(
         (data?['fecha_vencimiento'] ?? '').toString(),
       );
-      final deTienda =
-          (data?['suscripcion_producto'] ?? '').toString().isNotEmpty;
+      final deTienda = (data?['suscripcion_producto'] ?? '')
+          .toString()
+          .isNotEmpty;
       if (!sincronizado &&
           deTienda &&
           vence != null &&
@@ -2135,6 +2804,13 @@ class _CopilotScreenState extends State<CopilotScreen> {
   // PANEL DE PLANES
   // ----------------------------------------------------------
 
+  Future<void> _abrirMiCuenta() async {
+    final opcion = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => MiCuentaScreen(planData: _planData)),
+    );
+    if (opcion == 'planes' && mounted) await _abrirPlanes();
+  }
+
   Future<void> _abrirPlanes() async {
     final cambio = await Navigator.of(context).push<bool>(
       MaterialPageRoute(builder: (_) => PlanesScreen(planData: _planData)),
@@ -2179,7 +2855,6 @@ class _CopilotScreenState extends State<CopilotScreen> {
     );
   }
 
-
   // ----------------------------------------------------------
   // PANEL DE DOCUMENTOS
   // ----------------------------------------------------------
@@ -2208,19 +2883,20 @@ class _CopilotScreenState extends State<CopilotScreen> {
     );
 
     if (!mounted) return false;
+    final ok = faq != null && faq.preguntas.isNotEmpty;
     setState(() {
       _preparandoFaq = false;
-      if (faq != null && faq.isNotEmpty) {
-        _faq = faq;
+      if (ok) {
+        _faq = faq.preguntas;
+        _faqIdioma = faq.idioma;
         _faqFirma = firma;
       }
     });
 
-    final ok = faq != null && faq.isNotEmpty;
     if (avisar) {
       _mostrarMensaje(
         ok
-            ? 'Listo: ${faq.length} preguntas preparadas. Revísalas en Ensayo rápido.'
+            ? 'Listo: ${faq.preguntas.length} preguntas preparadas. Revísalas en Ensayo rápido.'
             : 'No se pudieron preparar las preguntas. Intenta de nuevo.',
       );
     }
@@ -2231,13 +2907,23 @@ class _CopilotScreenState extends State<CopilotScreen> {
     if (!_faqAlDia) {
       final ok = await _prepararFaq(avisar: false);
       if (!ok) {
-        _mostrarMensaje('No se pudieron preparar las preguntas. Intenta de nuevo.');
+        _mostrarMensaje(
+          'No se pudieron preparar las preguntas. Intenta de nuevo.',
+        );
         return;
       }
     }
     if (!mounted) return;
     final editadas = await Navigator.of(context).push<List<FaqItem>>(
-      MaterialPageRoute(builder: (_) => EnsayoRapidoScreen(faq: _faq)),
+      MaterialPageRoute(
+        builder: (_) => EnsayoRapidoScreen(
+          faq: _faq,
+          idioma: _faqIdioma,
+          contexto: _contextoSeleccionado,
+          notas: _notasController.text.trim(),
+          documentos: _construirDocumentosContexto(),
+        ),
+      ),
     );
     if (editadas != null && mounted) {
       setState(() => _faq = editadas);
@@ -2292,10 +2978,12 @@ class _CopilotScreenState extends State<CopilotScreen> {
           PopupMenuButton<String>(
             tooltip: 'Mi cuenta',
             onSelected: (opcion) {
+              if (opcion == 'cuenta') _abrirMiCuenta();
               if (opcion == 'planes') _abrirPlanes();
               if (opcion == 'salir') _cerrarSesion();
             },
             itemBuilder: (_) => const [
+              PopupMenuItem(value: 'cuenta', child: Text('Mi cuenta')),
               PopupMenuItem(value: 'planes', child: Text('Ver planes')),
               PopupMenuItem(value: 'salir', child: Text('Cerrar sesión')),
             ],
@@ -2324,7 +3012,9 @@ class _CopilotScreenState extends State<CopilotScreen> {
     if (_planError != null) {
       detalle = _planError!;
     } else if (!_loadingPlan && _planData != null) {
-      final plan = (_planData!['plan_actual'] ?? 'free').toString().toLowerCase();
+      final plan = (_planData!['plan_actual'] ?? 'free')
+          .toString()
+          .toLowerCase();
       etiqueta = 'PLAN ${nombrePlan(plan).toUpperCase()}';
       if (plan == 'free') {
         final s = (_planData!['sesiones_free_restantes'] as num?)?.toInt() ?? 0;
@@ -2340,7 +3030,9 @@ class _CopilotScreenState extends State<CopilotScreen> {
         detalle =
             '${(resta / 60).toStringAsFixed(1)} de ${(total / 60).toStringAsFixed(0)} horas';
         progreso = total == 0 ? 0 : (resta / total).clamp(0.0, 1.0);
-        final vence = formatearFecha(_planData!['fecha_vencimiento']?.toString());
+        final vence = formatearFecha(
+          _planData!['fecha_vencimiento']?.toString(),
+        );
         cifra = vence.isEmpty ? '' : 'hasta $vence';
       }
     }
@@ -2544,7 +3236,9 @@ class _CopilotScreenState extends State<CopilotScreen> {
                         ),
                       ),
                       Text(
-                        documento.activo ? 'Activo' : 'Guardado · no se enviará',
+                        documento.activo
+                            ? 'Activo'
+                            : 'Guardado · no se enviará',
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
@@ -2558,7 +3252,10 @@ class _CopilotScreenState extends State<CopilotScreen> {
                 ),
                 IconButton(
                   tooltip: 'Eliminar documento',
-                  icon: const Icon(Icons.delete_outline, color: Color(0xFFC0392B)),
+                  icon: const Icon(
+                    Icons.delete_outline,
+                    color: Color(0xFFC0392B),
+                  ),
                   onPressed: () => _eliminarDocumento(documento),
                 ),
               ],
@@ -2603,13 +3300,14 @@ class _CopilotScreenState extends State<CopilotScreen> {
               maxLines: 7,
               keyboardType: TextInputType.multiline,
               onChanged: (_) => setState(() {}),
-              decoration: _decoracionCampo(
-                pista:
-                    'Coloca el idioma, motivo y otros puntos importantes '
-                    'de la conversación.',
-              ).copyWith(
-                contentPadding: const EdgeInsets.fromLTRB(14, 12, 60, 12),
-              ),
+              decoration:
+                  _decoracionCampo(
+                    pista:
+                        'Coloca el idioma, motivo y otros puntos importantes '
+                        'de la conversación.',
+                  ).copyWith(
+                    contentPadding: const EdgeInsets.fromLTRB(14, 12, 60, 12),
+                  ),
             ),
             Positioned(
               right: 8,
@@ -2636,7 +3334,8 @@ class _CopilotScreenState extends State<CopilotScreen> {
                           : const Icon(
                               Icons.arrow_forward,
                               color: Colors.white,
-                              semanticLabel: 'Enviar notas y preparar preguntas',
+                              semanticLabel:
+                                  'Enviar notas y preparar preguntas',
                             ),
                     ),
                   ),
@@ -2682,7 +3381,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
                   padding: const EdgeInsets.fromLTRB(16, 18, 16, 24),
                   children: [
                     _seccion(
-                      titulo: '1 · CONTEXTO',
+                      titulo: 'CONTEXTO',
                       contenido: DropdownButtonFormField<String>(
                         initialValue: _contextoSeleccionado,
                         isExpanded: true,
@@ -2704,7 +3403,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
                       ),
                     ),
                     _seccion(
-                      titulo: '2 · DOCUMENTOS',
+                      titulo: 'DOCUMENTOS',
                       accion: Text(
                         '${_documentos.length}/$_maxDocsPermitidos',
                         style: const TextStyle(
@@ -2715,7 +3414,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
                       ),
                       contenido: _buildPanelDocumentos(),
                     ),
-                    _seccion(titulo: '3 · NOTAS', contenido: _campoNotas()),
+                    _seccion(titulo: 'NOTAS', contenido: _campoNotas()),
                     SizedBox(
                       height: 54,
                       child: OutlinedButton.icon(
@@ -2724,7 +3423,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
                             : _abrirEnsayoRapido,
                         icon: const Icon(Icons.mic_none),
                         label: const Text(
-                          '4 · Ensayo rápido',
+                          'Ensayo rápido',
                           style: TextStyle(
                             fontSize: 16,
                             fontWeight: FontWeight.w800,
@@ -2733,7 +3432,10 @@ class _CopilotScreenState extends State<CopilotScreen> {
                         style: OutlinedButton.styleFrom(
                           backgroundColor: Colors.white,
                           foregroundColor: kColorTurquesaTexto,
-                          side: const BorderSide(color: kColorTurquesa, width: 2),
+                          side: const BorderSide(
+                            color: kColorTurquesa,
+                            width: 2,
+                          ),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14),
                           ),
@@ -3269,9 +3971,9 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
       }
 
       // Respuesta normal (errores, sin saldo, límite de tiempo, etc.).
-      final texto = await response.stream
-          .bytesToString()
-          .timeout(const Duration(seconds: 25));
+      final texto = await response.stream.bytesToString().timeout(
+        const Duration(seconds: 25),
+      );
       await _procesarRespuestaJson(response.statusCode, texto);
     } finally {
       cliente.close();
@@ -3351,8 +4053,8 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
         case 'resumen':
           setState(() {
             iniciarNueva();
-            _resumenInterlocutor =
-                (evento['resumen_interlocutor_es'] ?? '').toString();
+            _resumenInterlocutor = (evento['resumen_interlocutor_es'] ?? '')
+                .toString();
           });
           break;
         case 'estrategia':
@@ -3375,17 +4077,20 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
           break;
         case 'final':
           if (evento['es_accionable'] == true) {
-            final finales = _convertirLineas(evento['respuesta_bilingue_lineas']);
+            final finales = _convertirLineas(
+              evento['respuesta_bilingue_lineas'],
+            );
             final idioma = (evento['idioma_detectado'] ?? '').toString();
             setState(() {
               if (_idiomaSesion.isEmpty && idioma.isNotEmpty) {
                 _idiomaSesion = idioma;
               }
-              _idiomaDetectado =
-                  _idiomaSesion.isNotEmpty ? _idiomaSesion : idioma;
+              _idiomaDetectado = _idiomaSesion.isNotEmpty
+                  ? _idiomaSesion
+                  : idioma;
               _respuestaLocal = false;
-              _resumenInterlocutor =
-                  (evento['resumen_interlocutor_es'] ?? '').toString();
+              _resumenInterlocutor = (evento['resumen_interlocutor_es'] ?? '')
+                  .toString();
               _estrategia = (evento['estrategia_es'] ?? '').toString();
               if (finales.isNotEmpty) _lineasBilingues = finales;
               _estado = _escuchando
@@ -3810,9 +4515,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
         const SizedBox(width: 10),
         Expanded(
           child: Text(
-            hablando
-                ? 'Captando la intervención…'
-                : 'Identificando idioma…',
+            hablando ? 'Captando la intervención…' : 'Identificando idioma…',
             style: const TextStyle(
               color: Color(0xFF80CBC4),
               fontSize: 16,
