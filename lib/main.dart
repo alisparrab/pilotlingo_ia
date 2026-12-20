@@ -1044,6 +1044,367 @@ class _PlanesScreenState extends State<PlanesScreen> {
 }
 
 // ============================================================
+// PREGUNTAS FRECUENTES (FAQ) Y RESPUESTA RÁPIDA LOCAL
+// ============================================================
+
+// Porcentaje mínimo de palabras de la pregunta FAQ que deben aparecer en
+// lo que dijo el interlocutor para usar la respuesta guardada.
+const double kUmbralCoincidenciaFaq = 0.60;
+
+class FaqItem {
+  String pregunta; // en el idioma de la conversación
+  String preguntaEs;
+  String estrategiaEs;
+  List<Map<String, String>> lineas; // {'respuesta', 'espanol'}
+
+  FaqItem({
+    required this.pregunta,
+    required this.preguntaEs,
+    required this.estrategiaEs,
+    required this.lineas,
+  });
+
+  factory FaqItem.fromServidor(Map<String, dynamic> json) {
+    final lineas = <Map<String, String>>[];
+    final raw = json['respuesta_bilingue_lineas'];
+    if (raw is List) {
+      for (final l in raw) {
+        if (l is Map) {
+          lineas.add({
+            'respuesta': (l['linea_respuesta'] ?? '').toString(),
+            'espanol': (l['traduccion_linea_es'] ?? '').toString(),
+          });
+        }
+      }
+    }
+    return FaqItem(
+      pregunta: (json['pregunta'] ?? '').toString(),
+      preguntaEs: (json['pregunta_es'] ?? '').toString(),
+      estrategiaEs: (json['estrategia_es'] ?? '').toString(),
+      lineas: lineas,
+    );
+  }
+
+  FaqItem copia() => FaqItem(
+    pregunta: pregunta,
+    preguntaEs: preguntaEs,
+    estrategiaEs: estrategiaEs,
+    lineas: [for (final l in lineas) Map<String, String>.from(l)],
+  );
+}
+
+// Palabras vacías: no cuentan para la coincidencia.
+const Set<String> _palabrasVacias = {
+  // inglés
+  'the', 'is', 'a', 'an', 'you', 'your', 'in', 'to', 'of', 'and', 'or',
+  'are', 'do', 'does', 'did', 'can', 'could', 'would', 'will', 'me', 'my',
+  'i', 'we', 'us', 'our', 'it', 'its', 'this', 'that', 'for', 'on', 'at',
+  'with', 'be', 'so',
+  // español
+  'el', 'la', 'los', 'las', 'un', 'una', 'unos', 'unas', 'de', 'del', 'en',
+  'y', 'o', 'que', 'qué', 'es', 'tu', 'tus', 'su', 'sus', 'te', 'se',
+  'al', 'por', 'para', 'con', 'mi', 'lo', 'le', 'nos', 'usted',
+};
+
+/// Minúsculas y sin signos de puntuación.
+List<String> palabrasNormalizadas(String texto) {
+  return texto
+      .toLowerCase()
+      .replaceAll(RegExp(r"[^\p{L}\p{N}\s']", unicode: true), ' ')
+      .replaceAll("'", '')
+      .split(RegExp(r'\s+'))
+      .where((p) => p.isNotEmpty)
+      .toList();
+}
+
+/// Minúsculas, sin signos de puntuación y sin palabras vacías.
+List<String> palabrasClave(String texto) =>
+    palabrasNormalizadas(texto)
+        .where((p) => !_palabrasVacias.contains(p))
+        .toList();
+
+/// Busca la pregunta FAQ que más se parece a lo que dijo el interlocutor.
+/// Devuelve null si ninguna alcanza el umbral.
+FaqItem? buscarFaqCoincidente(String transcripcion, List<FaqItem> faq) {
+  final dichas = palabrasNormalizadas(transcripcion).toSet();
+  if (dichas.isEmpty) return null;
+
+  FaqItem? mejor;
+  double mejorPuntaje = 0;
+  for (final item in faq) {
+    if (item.lineas.isEmpty) continue;
+    var claves = palabrasClave(item.pregunta).toSet();
+    // Preguntas muy cortas ("Tell me about yourself"): se usan todas
+    // sus palabras para no coincidir con cualquier frase.
+    if (claves.length < 3) claves = palabrasNormalizadas(item.pregunta).toSet();
+    if (claves.isEmpty) continue;
+    final coinciden = claves.where(dichas.contains).length;
+    final puntaje = coinciden / claves.length;
+    if (puntaje > mejorPuntaje) {
+      mejorPuntaje = puntaje;
+      mejor = item;
+    }
+  }
+  debugPrint(
+    '[FAQ] mejor coincidencia ${(mejorPuntaje * 100).toStringAsFixed(0)} %',
+  );
+  return mejorPuntaje >= kUmbralCoincidenciaFaq ? mejor : null;
+}
+
+/// Pide al servidor las 10 preguntas frecuentes de la sesión.
+Future<List<FaqItem>?> solicitarPreguntasFrecuentes({
+  required String contexto,
+  required String notas,
+  required String documentos,
+}) async {
+  final sesion = Supabase.instance.client.auth.currentSession;
+  if (sesion == null) return null;
+
+  try {
+    final r = await http
+        .post(
+          Uri.parse(kProcesarAudioUrl),
+          headers: {
+            'Content-Type': 'application/json',
+            'apikey': kSupabasePublishableKey,
+            'Authorization': 'Bearer ${sesion.accessToken}',
+          },
+          body: jsonEncode({
+            'accion': 'preparar_faq',
+            'usuario_id': sesion.user.id,
+            'contexto': contexto,
+            'notas_usuario': notas,
+            'documentos_contexto': documentos,
+          }),
+        )
+        .timeout(const Duration(seconds: 45));
+
+    if (r.statusCode != 200) {
+      debugPrint('[FAQ] servidor ${r.statusCode}: ${r.body}');
+      return null;
+    }
+    final data = jsonDecode(r.body);
+    final lista = data is Map ? data['preguntas'] : null;
+    if (lista is! List) return null;
+    return [
+      for (final q in lista)
+        if (q is Map) FaqItem.fromServidor(Map<String, dynamic>.from(q)),
+    ];
+  } catch (e) {
+    debugPrint('[FAQ] falló: $e');
+    return null;
+  }
+}
+
+// ------------------------------------------------------------
+// ENSAYO RÁPIDO: ver y editar las preguntas antes de empezar
+// ------------------------------------------------------------
+
+class EnsayoRapidoScreen extends StatefulWidget {
+  final List<FaqItem> faq;
+
+  const EnsayoRapidoScreen({super.key, required this.faq});
+
+  @override
+  State<EnsayoRapidoScreen> createState() => _EnsayoRapidoScreenState();
+}
+
+class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
+  late final List<FaqItem> _faq = [for (final f in widget.faq) f.copia()];
+
+  Widget _campo({
+    required String valor,
+    required ValueChanged<String> onChanged,
+    required String etiqueta,
+    TextStyle? estilo,
+  }) {
+    return TextFormField(
+      initialValue: valor,
+      onChanged: onChanged,
+      minLines: 1,
+      maxLines: 4,
+      style: estilo,
+      decoration: InputDecoration(
+        labelText: etiqueta,
+        isDense: true,
+        filled: true,
+        fillColor: const Color(0xFFF8FBFC),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: Color(0xFFD5E3E9)),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: Color(0xFFD5E3E9)),
+        ),
+      ),
+    );
+  }
+
+  Widget _tarjeta(int indice, FaqItem item) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE3ECF0)),
+      ),
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          tilePadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          leading: CircleAvatar(
+            radius: 15,
+            backgroundColor: kColorTurquesa,
+            child: Text(
+              '${indice + 1}',
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 13,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+          title: Text(
+            item.pregunta,
+            style: const TextStyle(
+              fontWeight: FontWeight.w700,
+              color: kColorAzulOscuro,
+            ),
+          ),
+          subtitle: item.preguntaEs.isEmpty
+              ? null
+              : Text(
+                  item.preguntaEs,
+                  style: const TextStyle(fontSize: 13, color: Color(0xFF5A7080)),
+                ),
+          children: [
+            _campo(
+              valor: item.pregunta,
+              etiqueta: 'Pregunta del interlocutor',
+              onChanged: (v) => item.pregunta = v,
+            ),
+            const SizedBox(height: 10),
+            _campo(
+              valor: item.estrategiaEs,
+              etiqueta: 'Estrategia',
+              onChanged: (v) => item.estrategiaEs = v,
+            ),
+            for (int i = 0; i < item.lineas.length; i++) ...[
+              const SizedBox(height: 14),
+              _campo(
+                valor: item.lineas[i]['respuesta'] ?? '',
+                etiqueta: 'Respuesta ${i + 1}',
+                estilo: const TextStyle(fontWeight: FontWeight.w600),
+                onChanged: (v) => item.lineas[i]['respuesta'] = v,
+              ),
+              const SizedBox(height: 6),
+              _campo(
+                valor: item.lineas[i]['espanol'] ?? '',
+                etiqueta: 'Traducción ${i + 1}',
+                onChanged: (v) => item.lineas[i]['espanol'] = v,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: kColorFondoClaro,
+      appBar: AppBar(
+        backgroundColor: kColorFondoClaro,
+        foregroundColor: kColorAzulOscuro,
+        title: const Text(
+          'Ensayo rápido',
+          style: TextStyle(fontWeight: FontWeight.w800),
+        ),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+        children: [
+          const Text(
+            'Estas son las preguntas que probablemente te harán. Léelas en '
+            'voz alta para ensayar y toca cualquiera para editarla. Si en '
+            'vivo te hacen una parecida, verás su respuesta al instante.',
+            style: TextStyle(color: Color(0xFF4B6575), height: 1.4),
+          ),
+          const SizedBox(height: 14),
+          for (int i = 0; i < _faq.length; i++) _tarjeta(i, _faq[i]),
+          const SizedBox(height: 8),
+          BotonPrincipalVerde(
+            texto: 'Guardar cambios',
+            icono: Icons.check,
+            onPressed: () => Navigator.of(context).pop(_faq),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------
+// Colores y botón de la marca (logo: gato piloto)
+// ------------------------------------------------------------
+
+const Color kColorTurquesa = Color(0xFF1A9FB6);
+const Color kColorTurquesaTexto = Color(0xFF137F93);
+const Color kColorAzulOscuro = Color(0xFF163343);
+const Color kColorVerde = Color(0xFF81D130);
+const Color kColorVerdeSombra = Color(0xFF5FA31C);
+const Color kColorFondoClaro = Color(0xFFF4F8FA);
+const Color kColorBorde = Color(0xFFE3ECF0);
+
+class BotonPrincipalVerde extends StatelessWidget {
+  final String texto;
+  final IconData icono;
+  final VoidCallback? onPressed;
+
+  const BotonPrincipalVerde({
+    super.key,
+    required this.texto,
+    required this.icono,
+    required this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final activo = onPressed != null;
+    return Container(
+      height: 60,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        boxShadow: activo
+            ? const [BoxShadow(color: kColorVerdeSombra, offset: Offset(0, 4))]
+            : null,
+      ),
+      child: ElevatedButton.icon(
+        onPressed: onPressed,
+        icon: Icon(icono, size: 22),
+        label: Text(
+          texto,
+          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+        ),
+        style: ElevatedButton.styleFrom(
+          backgroundColor: kColorVerde,
+          foregroundColor: kColorAzulOscuro,
+          disabledBackgroundColor: const Color(0xFFD9E6DD),
+          elevation: 0,
+          minimumSize: const Size.fromHeight(60),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================
 // MODELO DE DOCUMENTO LOCAL
 // ============================================================
 
@@ -1120,6 +1481,11 @@ class _CopilotScreenState extends State<CopilotScreen> {
   final List<DocumentoLocal> _documentos = [];
 
   bool _mostrarPanelPlanes = false;
+
+  // Preguntas frecuentes de esta sesión (se preparan una vez).
+  List<FaqItem> _faq = [];
+  String? _faqFirma;
+  bool _preparandoFaq = false;
 
   // ----------------------------------------------------------
   // INICIALIZACIÓN
@@ -1717,37 +2083,6 @@ class _CopilotScreenState extends State<CopilotScreen> {
   // TEXTO DE SALDO Y PLAN EN LA PANTALLA DE CONFIGURACIÓN
   // ----------------------------------------------------------
 
-  String _textoBarraSaldo() {
-    if (_loadingPlan) return 'Cargando saldo...';
-    if (_planError != null) return _planError!;
-    if (_planData == null) return 'Plan no encontrado';
-
-    final planActual = (_planData!['plan_actual'] ?? 'free')
-        .toString()
-        .toLowerCase();
-
-    if (planActual == 'free') {
-      final sesiones =
-          (_planData!['sesiones_free_restantes'] as num?)?.toInt() ?? 0;
-
-      return 'Plan Free · Sesiones restantes: $sesiones/5 · '
-          'Duración por sesión: 20 minutos · Toca para ver planes';
-    }
-
-    final totalMin =
-        (_planData!['minutos_bolsa_totales'] as num?)?.toDouble() ?? 0.0;
-    final usadosMin =
-        (_planData!['minutos_consumidos'] as num?)?.toDouble() ?? 0.0;
-    final restMin = (totalMin - usadosMin).clamp(0.0, totalMin);
-    final horas = (restMin / 60).toStringAsFixed(1);
-
-    final vence = formatearFecha(_planData!['fecha_vencimiento']?.toString());
-
-    return 'Plan ${nombrePlan(planActual)} · '
-        'Restante: $horas horas (${restMin.toStringAsFixed(0)} min)'
-        '${vence.isNotEmpty ? ' · Hasta el $vence' : ''}';
-  }
-
   // ----------------------------------------------------------
   // ABRIR COPILOTO EN VIVO
   // ----------------------------------------------------------
@@ -1762,6 +2097,19 @@ class _CopilotScreenState extends State<CopilotScreen> {
         .toString()
         .toLowerCase();
 
+    // Si no se tocó "enviar" ni "Ensayo rápido", las preguntas
+    // frecuentes se preparan ahora. Si fallan, se sigue sin ellas.
+    if (!_faqAlDia) {
+      final ok = await _prepararFaq(avisar: false);
+      if (!ok) {
+        _mostrarMensaje(
+          'No se pudieron preparar las preguntas frecuentes. '
+          'El copiloto funcionará igual.',
+        );
+      }
+    }
+    if (!mounted) return;
+
     final resultado = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
         builder: (_) => LiveCopilotScreen(
@@ -1769,6 +2117,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
           notas: _notasController.text.trim(),
           documentosContexto: _construirDocumentosContexto(),
           esPlanFree: planActual == 'free',
+          faq: _faqAlDia ? _faq : const [],
         ),
       ),
     );
@@ -1835,239 +2184,577 @@ class _CopilotScreenState extends State<CopilotScreen> {
   // PANEL DE DOCUMENTOS
   // ----------------------------------------------------------
 
-  Widget _buildPanelDocumentos() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            const Text(
-              'Documentos de contexto',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            Text(
-              '${_documentos.length}/$_maxDocsPermitidos',
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ],
-        ),
+  // ----------------------------------------------------------
+  // PREGUNTAS FRECUENTES DE LA SESIÓN
+  // ----------------------------------------------------------
 
-        const SizedBox(height: 4),
+  // Identifica con qué contexto, notas y documentos se prepararon.
+  String _firmaActual() =>
+      '$_contextoSeleccionado\u0001${_notasController.text.trim()}'
+      '\u0001${_construirDocumentosContexto()}';
 
-        Text(
-          'Máximo ${_esPlanPago ? 15 : 5} MB por archivo · '
-          'TXT, MD, PDF y DOCX',
-          style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
-        ),
+  bool get _faqAlDia => _faq.isNotEmpty && _faqFirma == _firmaActual();
 
-        const SizedBox(height: 8),
+  Future<bool> _prepararFaq({bool avisar = true}) async {
+    if (_preparandoFaq) return false;
+    FocusScope.of(context).unfocus();
+    setState(() => _preparandoFaq = true);
 
-        if (_loadingDocumentos) const LinearProgressIndicator(),
+    final firma = _firmaActual();
+    final faq = await solicitarPreguntasFrecuentes(
+      contexto: _contextoSeleccionado,
+      notas: _notasController.text.trim(),
+      documentos: _construirDocumentosContexto(),
+    );
 
-        if (!_loadingDocumentos && _documentos.isEmpty)
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: Colors.grey.shade100,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: const Text(
-              'Todavía no tienes documentos guardados. '
-              'Puedes adjuntarlos aquí y se conservarán en tu teléfono para futuras sesiones.',
-              style: TextStyle(fontSize: 13),
+    if (!mounted) return false;
+    setState(() {
+      _preparandoFaq = false;
+      if (faq != null && faq.isNotEmpty) {
+        _faq = faq;
+        _faqFirma = firma;
+      }
+    });
+
+    final ok = faq != null && faq.isNotEmpty;
+    if (avisar) {
+      _mostrarMensaje(
+        ok
+            ? 'Listo: ${faq.length} preguntas preparadas. Revísalas en Ensayo rápido.'
+            : 'No se pudieron preparar las preguntas. Intenta de nuevo.',
+      );
+    }
+    return ok;
+  }
+
+  Future<void> _abrirEnsayoRapido() async {
+    if (!_faqAlDia) {
+      final ok = await _prepararFaq(avisar: false);
+      if (!ok) {
+        _mostrarMensaje('No se pudieron preparar las preguntas. Intenta de nuevo.');
+        return;
+      }
+    }
+    if (!mounted) return;
+    final editadas = await Navigator.of(context).push<List<FaqItem>>(
+      MaterialPageRoute(builder: (_) => EnsayoRapidoScreen(faq: _faq)),
+    );
+    if (editadas != null && mounted) {
+      setState(() => _faq = editadas);
+    }
+  }
+
+  Future<void> _cerrarSesion() async {
+    await cerrarSesionCompleta();
+    if (!mounted) return;
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const LoginScreen()),
+      (route) => false,
+    );
+  }
+
+  // ----------------------------------------------------------
+  // PANTALLA PREVIA (MODO CLARO)
+  // ----------------------------------------------------------
+
+  Widget _encabezado() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 12, 12),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Image.asset('assets/logo.png', width: 64, height: 64),
+              const SizedBox(height: 2),
+              const Text.rich(
+                TextSpan(
+                  text: 'Pilot Lingo ',
+                  children: [
+                    TextSpan(
+                      text: 'IA',
+                      style: TextStyle(color: kColorTurquesa),
+                    ),
+                  ],
+                ),
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  color: kColorAzulOscuro,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(width: 10),
+          Expanded(child: _tarjetaPlan()),
+          const SizedBox(width: 6),
+          PopupMenuButton<String>(
+            tooltip: 'Mi cuenta',
+            onSelected: (opcion) {
+              if (opcion == 'planes') _abrirPlanes();
+              if (opcion == 'salir') _cerrarSesion();
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'planes', child: Text('Ver planes')),
+              PopupMenuItem(value: 'salir', child: Text('Cerrar sesión')),
+            ],
+            child: Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: Colors.white,
+                shape: BoxShape.circle,
+                border: Border.all(color: const Color(0xFFD5E3E9)),
+              ),
+              child: const Icon(Icons.person_outline, color: kColorAzulOscuro),
             ),
           ),
+        ],
+      ),
+    );
+  }
 
-        for (final documento in _documentos)
-          Card(
-            margin: const EdgeInsets.only(top: 8),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              child: Row(
+  Widget _tarjetaPlan() {
+    String etiqueta = 'PLAN';
+    String detalle = 'Cargando saldo...';
+    double progreso = 0;
+    String cifra = '';
+
+    if (_planError != null) {
+      detalle = _planError!;
+    } else if (!_loadingPlan && _planData != null) {
+      final plan = (_planData!['plan_actual'] ?? 'free').toString().toLowerCase();
+      etiqueta = 'PLAN ${nombrePlan(plan).toUpperCase()}';
+      if (plan == 'free') {
+        final s = (_planData!['sesiones_free_restantes'] as num?)?.toInt() ?? 0;
+        detalle = '$s de 5 sesiones · 20 min c/u';
+        progreso = (s / 5).clamp(0.0, 1.0);
+        cifra = '$s/5';
+      } else {
+        final total =
+            (_planData!['minutos_bolsa_totales'] as num?)?.toDouble() ?? 0.0;
+        final usados =
+            (_planData!['minutos_consumidos'] as num?)?.toDouble() ?? 0.0;
+        final resta = (total - usados).clamp(0.0, total);
+        detalle =
+            '${(resta / 60).toStringAsFixed(1)} de ${(total / 60).toStringAsFixed(0)} horas';
+        progreso = total == 0 ? 0 : (resta / total).clamp(0.0, 1.0);
+        final vence = formatearFecha(_planData!['fecha_vencimiento']?.toString());
+        cifra = vence.isEmpty ? '' : 'hasta $vence';
+      }
+    }
+
+    return Material(
+      color: Colors.white,
+      elevation: 2,
+      shadowColor: const Color(0x22163343),
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: _loadingPlan ? null : _abrirPlanes,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
                 children: [
-                  Checkbox(
-                    value: documento.activo,
-                    onChanged: (valor) {
-                      _cambiarEstadoDocumento(documento, valor ?? false);
-                    },
-                  ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          documento.nombre,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.w600),
+                  Flexible(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFEAF0F3),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        etiqueta,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF4B6575),
                         ),
-                        const SizedBox(height: 3),
-                        Text(
-                          '${(documento.bytes / (1024 * 1024)).toStringAsFixed(2)} MB · '
-                          '${documento.texto.length} caracteres extraídos',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: Colors.grey.shade600,
-                          ),
-                        ),
-                        Text(
-                          documento.activo
-                              ? 'Activo para esta sesión'
-                              : 'Guardado · No se enviará',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: documento.activo
-                                ? Colors.green.shade700
-                                : Colors.grey.shade600,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
-                  IconButton(
-                    tooltip: 'Eliminar documento',
-                    icon: const Icon(Icons.delete_outline, color: Colors.red),
-                    onPressed: () {
-                      _eliminarDocumento(documento);
-                    },
+                  const Spacer(),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: kColorVerde),
+                    ),
+                    child: const Text(
+                      'Ver planes ›',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF3F7A0E),
+                      ),
+                    ),
                   ),
                 ],
               ),
+              const SizedBox(height: 6),
+              Text(
+                detalle,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: kColorAzulOscuro,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(3),
+                      child: LinearProgressIndicator(
+                        value: _loadingPlan ? null : progreso,
+                        minHeight: 6,
+                        color: const Color(0xFF3DB24A),
+                        backgroundColor: const Color(0xFFE3ECF0),
+                      ),
+                    ),
+                  ),
+                  if (cifra.isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    Text(
+                      cifra,
+                      style: const TextStyle(
+                        fontSize: 10,
+                        color: Color(0xFF4B6575),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _seccion({
+    required String titulo,
+    Widget? accion,
+    required Widget contenido,
+  }) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: kColorBorde),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  titulo,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.3,
+                    color: Color(0xFF4B6575),
+                  ),
+                ),
+              ),
+              ?accion,
+            ],
+          ),
+          const SizedBox(height: 10),
+          contenido,
+        ],
+      ),
+    );
+  }
+
+  InputDecoration _decoracionCampo({String? pista}) {
+    final borde = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(12),
+      borderSide: const BorderSide(color: Color(0xFFD5E3E9)),
+    );
+    return InputDecoration(
+      hintText: pista,
+      hintStyle: const TextStyle(color: Color(0xFF5A7080), height: 1.4),
+      filled: true,
+      fillColor: const Color(0xFFF8FBFC),
+      border: borde,
+      enabledBorder: borde,
+      focusedBorder: borde.copyWith(
+        borderSide: const BorderSide(color: kColorTurquesa, width: 1.6),
+      ),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+    );
+  }
+
+  Widget _buildPanelDocumentos() {
+    if (_loadingDocumentos) return const LinearProgressIndicator();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final documento in _documentos)
+          Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.only(left: 4),
+            decoration: BoxDecoration(
+              color: documento.activo
+                  ? const Color(0xFFEAF7FA)
+                  : const Color(0xFFF1F4F6),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: [
+                Checkbox(
+                  value: documento.activo,
+                  activeColor: kColorTurquesa,
+                  onChanged: (valor) {
+                    _cambiarEstadoDocumento(documento, valor ?? false);
+                  },
+                ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        documento.nombre,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: kColorAzulOscuro,
+                        ),
+                      ),
+                      Text(
+                        documento.activo ? 'Activo' : 'Guardado · no se enviará',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: documento.activo
+                              ? kColorTurquesaTexto
+                              : const Color(0xFF6B7C86),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Eliminar documento',
+                  icon: const Icon(Icons.delete_outline, color: Color(0xFFC0392B)),
+                  onPressed: () => _eliminarDocumento(documento),
+                ),
+              ],
             ),
           ),
-
-        const SizedBox(height: 8),
-
-        OutlinedButton.icon(
+        OutlinedButton(
           onPressed: (_loadingDocumentos || _loadingPlan)
               ? null
               : _adjuntarDocumentoLocal,
-          icon: const Icon(Icons.attach_file),
-          label: const Text('Adjuntar nuevo documento'),
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size.fromHeight(44),
+            foregroundColor: kColorTurquesaTexto,
+            side: const BorderSide(color: Color(0xFF9CC9D4)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          child: const Text(
+            '+ Adjuntar documento',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
         ),
-
-        const SizedBox(height: 4),
-
+        const SizedBox(height: 6),
         Text(
-          'Los documentos permanecen en el almacenamiento privado del teléfono.',
-          style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+          'TXT, MD, PDF o DOCX · máximo ${_esPlanPago ? 15 : 5} MB. '
+          'Se guardan solo en tu teléfono.',
+          style: const TextStyle(fontSize: 11.5, color: Color(0xFF5A7080)),
         ),
       ],
     );
   }
 
-  // ----------------------------------------------------------
-  // PANTALLA DE CONFIGURACIÓN (MODO CLARO)
-  // ----------------------------------------------------------
+  Widget _campoNotas() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Stack(
+          children: [
+            TextField(
+              controller: _notasController,
+              minLines: 4,
+              maxLines: 7,
+              keyboardType: TextInputType.multiline,
+              onChanged: (_) => setState(() {}),
+              decoration: _decoracionCampo(
+                pista:
+                    'Coloca el idioma, motivo y otros puntos importantes '
+                    'de la conversación.',
+              ).copyWith(
+                contentPadding: const EdgeInsets.fromLTRB(14, 12, 60, 12),
+              ),
+            ),
+            Positioned(
+              right: 8,
+              bottom: 8,
+              child: Material(
+                color: kColorTurquesa,
+                shape: const CircleBorder(),
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: _preparandoFaq ? null : () => _prepararFaq(),
+                  child: SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: Center(
+                      child: _preparandoFaq
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(
+                              Icons.arrow_forward,
+                              color: Colors.white,
+                              semanticLabel: 'Enviar notas y preparar preguntas',
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (_preparandoFaq || _faqAlDia) ...[
+          const SizedBox(height: 8),
+          Text(
+            _preparandoFaq
+                ? 'Preparando 10 preguntas frecuentes…'
+                : '✓ ${_faq.length} preguntas listas para esta sesión',
+            style: const TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: kColorTurquesaTexto,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    final cargando = _loadingPlan || _loadingDocumentos || _planData == null;
+
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Pilot Lingo IA'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.logout),
-            tooltip: 'Cerrar sesión',
-            onPressed: () async {
-              await cerrarSesionCompleta();
-              if (!context.mounted) return;
-              Navigator.of(context).pushAndRemoveUntil(
-                MaterialPageRoute(builder: (_) => const LoginScreen()),
-                (route) => false,
-              );
-            },
-          ),
-        ],
-      ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Material(
-            color: Colors.blue.shade50,
-            borderRadius: BorderRadius.circular(12),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(12),
-              onTap: _loadingPlan ? null : _abrirPlanes,
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Row(
+      backgroundColor: Colors.white,
+      body: SafeArea(
+        child: Column(
+          children: [
+            _encabezado(),
+            Expanded(
+              child: Container(
+                decoration: const BoxDecoration(
+                  color: kColorFondoClaro,
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+                ),
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 18, 16, 24),
                   children: [
-                    const Icon(
-                      Icons.account_balance_wallet_outlined,
-                      color: Color(0xFF1565C0),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        _textoBarraSaldo(),
-                        style: const TextStyle(fontWeight: FontWeight.w600),
+                    _seccion(
+                      titulo: '1 · CONTEXTO',
+                      contenido: DropdownButtonFormField<String>(
+                        initialValue: _contextoSeleccionado,
+                        isExpanded: true,
+                        icon: const Icon(
+                          Icons.arrow_drop_down,
+                          color: kColorTurquesa,
+                        ),
+                        decoration: _decoracionCampo(),
+                        items: _contextos
+                            .map(
+                              (c) => DropdownMenuItem(value: c, child: Text(c)),
+                            )
+                            .toList(),
+                        onChanged: (val) {
+                          if (val != null) {
+                            setState(() => _contextoSeleccionado = val);
+                          }
+                        },
                       ),
                     ),
-                    const Icon(Icons.chevron_right, color: Color(0xFF1565C0)),
+                    _seccion(
+                      titulo: '2 · DOCUMENTOS',
+                      accion: Text(
+                        '${_documentos.length}/$_maxDocsPermitidos',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFF4B6575),
+                        ),
+                      ),
+                      contenido: _buildPanelDocumentos(),
+                    ),
+                    _seccion(titulo: '3 · NOTAS', contenido: _campoNotas()),
+                    SizedBox(
+                      height: 54,
+                      child: OutlinedButton.icon(
+                        onPressed: (cargando || _preparandoFaq)
+                            ? null
+                            : _abrirEnsayoRapido,
+                        icon: const Icon(Icons.mic_none),
+                        label: const Text(
+                          '4 · Ensayo rápido',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          backgroundColor: Colors.white,
+                          foregroundColor: kColorTurquesaTexto,
+                          side: const BorderSide(color: kColorTurquesa, width: 2),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 22),
+                    BotonPrincipalVerde(
+                      texto: 'Abrir copiloto en vivo',
+                      icono: Icons.headset_mic_outlined,
+                      onPressed: (cargando || _preparandoFaq)
+                          ? null
+                          : _abrirCopilotoEnVivo,
+                    ),
+                    if (_mostrarPanelPlanes) _buildPanelPlanes(),
                   ],
                 ),
               ),
             ),
-          ),
-          const SizedBox(height: 18),
-          DropdownButtonFormField<String>(
-            initialValue: _contextoSeleccionado,
-            decoration: const InputDecoration(
-              labelText: 'Contexto de la conversación',
-              border: OutlineInputBorder(),
-            ),
-            items: _contextos
-                .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                .toList(),
-            onChanged: (val) {
-              if (val != null) {
-                setState(() => _contextoSeleccionado = val);
-              }
-            },
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: _notasController,
-            minLines: 5,
-            maxLines: 7,
-            textAlignVertical: TextAlignVertical.top,
-            keyboardType: TextInputType.multiline,
-            decoration: const InputDecoration(
-              labelText: 'Notas para esta sesión (opcional)',
-              hintText:
-                  'Añade información que Pilot Lingo IA deba considerar...',
-              alignLabelWithHint: true,
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 18),
-          _buildPanelDocumentos(),
-          const SizedBox(height: 20),
-          SizedBox(
-            height: 52,
-            child: ElevatedButton.icon(
-              onPressed:
-                  (_loadingPlan || _loadingDocumentos || _planData == null)
-                  ? null
-                  : _abrirCopilotoEnVivo,
-              icon: const Icon(Icons.headset_mic),
-              label: const Text(
-                'Abrir copiloto en vivo',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          const Text(
-            'Al entrar al copiloto podrás iniciar la escucha del micrófono. '
-            'Las intervenciones se enviarán automáticamente cuando detecte una pausa.',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 12, color: Colors.black54),
-          ),
-          if (_mostrarPanelPlanes) _buildPanelPlanes(),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -2082,6 +2769,7 @@ class LiveCopilotScreen extends StatefulWidget {
   final String notas;
   final String documentosContexto;
   final bool esPlanFree;
+  final List<FaqItem> faq;
 
   const LiveCopilotScreen({
     super.key,
@@ -2089,6 +2777,7 @@ class LiveCopilotScreen extends StatefulWidget {
     required this.notas,
     required this.documentosContexto,
     required this.esPlanFree,
+    this.faq = const [],
   });
 
   @override
@@ -2144,6 +2833,8 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
   String _idiomaDetectado = '';
   String _resumenInterlocutor = '';
   String _estrategia = '';
+  // true cuando lo que se ve es una respuesta guardada (sin Gemini).
+  bool _respuestaLocal = false;
   List<Map<String, String>> _lineasBilingues = [];
   // true mientras se espera el idioma de la intervención en curso.
   bool _identificandoIdioma = false;
@@ -2615,6 +3306,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
         _lineasBilingues = [];
         _resumenInterlocutor = '';
         _estrategia = '';
+        _respuestaLocal = false;
         _estado = 'Respondiendo…';
       }
 
@@ -2628,6 +3320,33 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
               _idiomaDetectado = idioma;
             }
           });
+          break;
+        case 'transcripcion':
+          // Camino B: si lo que dijo el interlocutor coincide con una
+          // pregunta frecuente, se muestra su respuesta guardada y se
+          // corta la respuesta de Gemini (salir del bucle la cancela).
+          final dicho = (evento['transcripcion_interlocutor'] ?? '').toString();
+          final faq = widget.faq.isEmpty
+              ? null
+              : buscarFaqCoincidente(dicho, widget.faq);
+          if (faq != null) {
+            setState(() {
+              nuevaRespuesta = true;
+              iniciarNueva();
+              _respuestaLocal = true;
+              _resumenInterlocutor = faq.preguntaEs.isNotEmpty
+                  ? faq.preguntaEs
+                  : faq.pregunta;
+              _estrategia = faq.estrategiaEs;
+              _lineasBilingues = [
+                for (final l in faq.lineas) Map<String, String>.from(l),
+              ];
+              _estado = _escuchando
+                  ? '⚡ Respuesta rápida local. Continúo escuchando...'
+                  : '⚡ Respuesta rápida local.';
+            });
+            return;
+          }
           break;
         case 'resumen':
           setState(() {
@@ -2664,6 +3383,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
               }
               _idiomaDetectado =
                   _idiomaSesion.isNotEmpty ? _idiomaSesion : idioma;
+              _respuestaLocal = false;
               _resumenInterlocutor =
                   (evento['resumen_interlocutor_es'] ?? '').toString();
               _estrategia = (evento['estrategia_es'] ?? '').toString();
@@ -2759,6 +3479,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
     if (mounted && body['es_accionable'] == true) {
       setState(() {
         _idiomaDetectado = (body['idioma_detectado'] ?? '').toString();
+        _respuestaLocal = false;
         _resumenInterlocutor = (body['resumen_interlocutor_es'] ?? '')
             .toString();
         _estrategia = (body['estrategia_es'] ?? '').toString();
@@ -3229,6 +3950,30 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
                     style: const TextStyle(
                       color: Color(0xFFFFE0A3),
                       fontSize: 15,
+                    ),
+                  ),
+                ),
+              if (_respuestaLocal && _lineasBilingues.isNotEmpty)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0x2281D130),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: const Color(0x6681D130)),
+                    ),
+                    child: const Text(
+                      '⚡ Respuesta rápida local',
+                      style: TextStyle(
+                        color: Color(0xFFB8EC86),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
                 ),
