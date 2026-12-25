@@ -1,16 +1,18 @@
 // ============================================================
 // Pilot Lingo IA · sincronizar-plan
 //
-// Pone en usuarios_planes el plan que la persona tiene pagado en
-// Google Play. La fuente de verdad es RevenueCat: esta función le
-// pregunta qué suscripción está activa y aplica el resultado con la
-// función SQL aplicar_suscripcion.
+// Suma a usuarios_planes las horas que la persona compró en Google
+// Play. Los paquetes son de PAGO ÚNICO (productos integrados, no
+// suscripciones): cada compra suma sus horas y las horas no vencen.
+// La fuente de verdad es RevenueCat: esta función le pregunta qué
+// compras tiene la persona y suma cada una UNA sola vez con la
+// función SQL acreditar_compra_horas.
 //
 // La llaman dos:
-//   1. RevenueCat (webhook) en cada compra, renovación, cancelación
-//      o vencimiento. Se reconoce por el secreto REVENUECAT_WEBHOOK_AUTH.
-//   2. La app, justo después de comprar o restaurar, con la sesión
-//      del usuario (Authorization: Bearer <token de Supabase>).
+//   1. RevenueCat (webhook) en cada compra. Se reconoce por el
+//      secreto REVENUECAT_WEBHOOK_AUTH.
+//   2. La app, justo después de comprar o al tocar "Revisar compras",
+//      con la sesión del usuario (Authorization: Bearer <token>).
 //
 // Secretos necesarios en Supabase (Edge Functions → Secrets):
 //   REVENUECAT_SECRET_KEY     clave secreta de RevenueCat (empieza con sk_)
@@ -30,14 +32,12 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 }
 
-// Planes aprobados (20 dic 2026). La clave es el ID de la suscripción en Google
-// Play Console (Monetizar → Suscripciones) y también el valor de
-// plan_actual en usuarios_planes.
-const PLANES: Record<string, { horas: number }> = {
-  premium_mensual: { horas: 12 },
-  premium_anual: { horas: 100 },
-  super_premium_mensual: { horas: 60 },
-  super_premium_anual: { horas: 400 },
+// Paquetes aprobados (25 dic 2026), de pago único. La clave es el ID del
+// producto integrado en Google Play Console (Monetizar → Productos
+// integrados) y también el valor de plan_actual en usuarios_planes.
+const PAQUETES: Record<string, { horas: number }> = {
+  premium: { horas: 10 },
+  super_premium: { horas: 120 },
 }
 
 function respuesta(cuerpo: unknown, status = 200): Response {
@@ -47,43 +47,10 @@ function respuesta(cuerpo: unknown, status = 200): Response {
   })
 }
 
-function fechaMs(valor: unknown): number {
-  if (typeof valor !== "string" || !valor) return 0
-  const ms = Date.parse(valor)
-  return Number.isNaN(ms) ? 0 : ms
-}
-
-type Suscripcion = {
-  expires_date?: string | null
-  grace_period_expires_date?: string | null
+type CompraUnica = {
+  id?: string
+  store_transaction_id?: string | null
   purchase_date?: string | null
-  unsubscribe_detected_at?: string | null
-  refunded_at?: string | null
-}
-
-// Elige la suscripción activa (la comprada más recientemente, si hay
-// varias) entre las que RevenueCat informa para este usuario.
-function suscripcionActiva(subs: Record<string, Suscripcion>) {
-  const ahora = Date.now()
-  let mejor:
-    | { producto: string; plan: string; compra: number; vence: number; s: Suscripcion }
-    | null = null
-
-  for (const [producto, s] of Object.entries(subs)) {
-    // En Google Play el producto puede venir como "suscripcion:planbase".
-    const plan = producto.split(":")[0]
-    if (!PLANES[plan]) continue
-    if (s.refunded_at) continue
-
-    const vence = Math.max(fechaMs(s.expires_date), fechaMs(s.grace_period_expires_date))
-    if (vence <= ahora) continue
-
-    const compra = fechaMs(s.purchase_date)
-    if (!mejor || compra > mejor.compra) {
-      mejor = { producto, plan, compra, vence, s }
-    }
-  }
-  return mejor
 }
 
 async function sincronizarUsuario(
@@ -100,37 +67,33 @@ async function sincronizarUsuario(
     throw new Error(`RevenueCat respondió ${r.status}: ${(await r.text()).slice(0, 300)}`)
   }
   const datos = await r.json()
-  const subs = (datos?.subscriber?.subscriptions ?? {}) as Record<string, Suscripcion>
-  const activa = suscripcionActiva(subs)
+  const compras = (datos?.subscriber?.non_subscriptions ?? {}) as Record<string, CompraUnica[]>
 
-  const parametros = activa
-    ? {
+  const resultados: unknown[] = []
+  for (const [productoTienda, lista] of Object.entries(compras)) {
+    // En Google Play el producto puede venir como "producto:algo".
+    const producto = productoTienda.split(":")[0]
+    const paquete = PAQUETES[producto]
+    if (!paquete || !Array.isArray(lista)) continue
+
+    for (const compra of lista) {
+      const transaccion = compra.store_transaction_id || compra.id
+      if (!transaccion) continue
+
+      const { data, error } = await supabase.rpc("acreditar_compra_horas", {
         p_usuario_id: usuarioId,
-        p_plan: activa.plan,
-        p_minutos: PLANES[activa.plan].horas * 60,
-        p_producto: activa.producto,
-        p_periodo_inicio: new Date(activa.compra).toISOString(),
-        p_vence: new Date(activa.vence).toISOString(),
-        p_renueva: !activa.s.unsubscribe_detected_at,
-      }
-    : {
-        p_usuario_id: usuarioId,
-        p_plan: "free",
-        p_minutos: 0,
-        p_producto: null,
-        p_periodo_inicio: null,
-        p_vence: null,
-        p_renueva: null,
-      }
+        p_transaccion: transaccion,
+        p_producto: producto,
+        p_minutos: paquete.horas * 60,
+        p_comprado_en: compra.purchase_date ?? null,
+      })
+      if (error) throw new Error(`acreditar_compra_horas: ${error.message}`)
+      resultados.push({ producto, transaccion, ...data })
+    }
+  }
 
-  const { data, error } = await supabase.rpc("aplicar_suscripcion", parametros)
-  if (error) throw new Error(`aplicar_suscripcion: ${error.message}`)
-
-  console.log(
-    `[SINCRONIZAR] usuario=${usuarioId} plan=${parametros.p_plan} ` +
-      `resultado=${JSON.stringify(data)}`,
-  )
-  return data
+  console.log(`[SINCRONIZAR] usuario=${usuarioId} resultado=${JSON.stringify(resultados)}`)
+  return resultados
 }
 
 Deno.serve(async (req) => {
