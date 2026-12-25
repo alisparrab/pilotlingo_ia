@@ -668,54 +668,40 @@ class _NuevaContrasenaScreenState extends State<NuevaContrasenaScreen> {
 // ============================================================
 
 class PlanPago {
-  final String id; // ID de la suscripción en Google Play = plan_actual
+  final String id; // ID del producto en Google Play = plan_actual
   final String nombre;
   final int horas;
-  final bool anual;
   final String precioReferencia; // se muestra si Google Play no responde
 
   const PlanPago({
     required this.id,
     required this.nombre,
     required this.horas,
-    required this.anual,
     required this.precioReferencia,
   });
-
-  /// Horas por mes, para saber si un cambio de plan es una mejora.
-  double get horasPorMes => anual ? horas / 12 : horas.toDouble();
 }
 
-// Planes aprobados el 20 de diciembre de 2026. Las horas deben coincidir
-// con las de la Edge Function sincronizar-plan.
+// Plan Free: sesiones gratis y duración máxima de cada una. El servidor
+// controla los mismos valores (SQL 2026-12-25 y cobrar_tiempo_sesion).
+const int kSesionesFree = 4;
+const int kMinutosSesionFree = 20;
+
+// Paquetes aprobados el 25 de diciembre de 2026: pago único, sin
+// renovación. Cada compra suma sus horas al saldo y las horas no vencen.
+// Las horas deben coincidir con las de la Edge Function sincronizar-plan.
+// El id es el del producto integrado (no suscripción) en Google Play.
 const List<PlanPago> kPlanesPago = [
   PlanPago(
-    id: 'premium_mensual',
-    nombre: 'Premium Mensual',
-    horas: 12,
-    anual: false,
+    id: 'premium',
+    nombre: 'Premium',
+    horas: 10,
     precioReferencia: 'US\$ 5,99',
   ),
   PlanPago(
-    id: 'premium_anual',
-    nombre: 'Premium Anual',
-    horas: 100,
-    anual: true,
-    precioReferencia: 'US\$ 44,99',
-  ),
-  PlanPago(
-    id: 'super_premium_mensual',
-    nombre: 'Super Premium Mensual',
-    horas: 60,
-    anual: false,
-    precioReferencia: 'US\$ 25,99',
-  ),
-  PlanPago(
-    id: 'super_premium_anual',
-    nombre: 'Super Premium Anual',
-    horas: 400,
-    anual: true,
-    precioReferencia: 'US\$ 155,99',
+    id: 'super_premium',
+    nombre: 'Super Premium',
+    horas: 120,
+    precioReferencia: 'US\$ 59,90',
   ),
 ];
 
@@ -728,7 +714,12 @@ PlanPago? buscarPlanPago(String? id) {
 
 String nombrePlan(String? id) {
   if (id == null || id == 'free') return 'Free';
-  return buscarPlanPago(id)?.nombre ?? id;
+  final plan = buscarPlanPago(id);
+  if (plan != null) return plan.nombre;
+  // Planes antiguos (premium_mensual, super_premium_anual, ...).
+  if (id.startsWith('super_premium')) return 'Super Premium';
+  if (id.startsWith('premium')) return 'Premium';
+  return id;
 }
 
 String formatearFecha(String? iso) {
@@ -804,9 +795,6 @@ class _PlanesScreenState extends State<PlanesScreen> {
   String get _planActual =>
       (widget.planData?['plan_actual'] ?? 'free').toString().toLowerCase();
 
-  bool get _planActualEsDeTienda =>
-      (widget.planData?['suscripcion_producto'] ?? '').toString().isNotEmpty;
-
   @override
   void initState() {
     super.initState();
@@ -858,38 +846,20 @@ class _PlanesScreenState extends State<PlanesScreen> {
     final paquete = _paquetes[plan.id];
     if (paquete == null) return;
 
-    // Si ya paga otro plan, se reemplaza (Google no cobra los dos).
-    // Mejora (más horas por mes): cambia ya, con crédito del tiempo pagado.
-    // Rebaja: cambia cuando termina el periodo que ya pagó.
-    StoreProductChangeInfo? cambio;
-    final actual = buscarPlanPago(_planActual);
-    if (actual != null && actual.id != plan.id && _planActualEsDeTienda) {
-      cambio = StoreProductChangeInfo(
-        actual.id,
-        replacementMode: plan.horasPorMes > actual.horasPorMes
-            ? StoreReplacementMode.withTimeProration
-            : StoreReplacementMode.deferred,
-      );
-    }
-
     setState(() {
       _comprando = true;
       _aviso = null;
     });
 
     try {
-      await Purchases.purchase(
-        PurchaseParams.package(paquete, productChangeInfo: cambio),
-      );
+      await Purchases.purchase(PurchaseParams.package(paquete));
       await sincronizarPlanServidor();
 
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            cambio?.replacementMode == StoreReplacementMode.deferred
-                ? 'Listo. Tu plan cambiará a ${plan.nombre} al terminar el periodo actual.'
-                : '¡Gracias! Ya tienes ${plan.nombre}.',
+            '¡Gracias! Se sumaron ${plan.horas} horas a tu saldo.',
           ),
         ),
       );
@@ -901,9 +871,8 @@ class _PlanesScreenState extends State<PlanesScreen> {
         if (codigo == PurchasesErrorCode.purchaseCancelledError) {
           _aviso = null;
         } else if (codigo == PurchasesErrorCode.paymentPendingError) {
-          _aviso = 'El pago quedó pendiente. Tu plan se activará cuando Google lo confirme.';
-        } else if (codigo == PurchasesErrorCode.productAlreadyPurchasedError) {
-          _aviso = 'Ya tienes este plan. Prueba "Restaurar compras".';
+          _aviso =
+              'El pago quedó pendiente. Tus horas se sumarán cuando Google lo confirme.';
         } else {
           _aviso = 'No se pudo completar la compra: ${e.message}';
         }
@@ -917,34 +886,31 @@ class _PlanesScreenState extends State<PlanesScreen> {
     }
   }
 
-  Future<void> _restaurar() async {
+  /// Vuelve a revisar las compras por si alguna no se sumó (sin internet,
+  /// pago pendiente ya aprobado, etc.).
+  Future<void> _revisarCompras() async {
     setState(() {
       _comprando = true;
       _aviso = null;
     });
     try {
-      await Purchases.restorePurchases();
-      await sincronizarPlanServidor();
+      await Purchases.syncPurchasesForResult();
+      final ok = await sincronizarPlanServidor();
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Compras restauradas.')));
-      Navigator.of(context).pop(true);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ok
+                ? 'Compras revisadas. Tu saldo está al día.'
+                : 'No se pudo revisar. Intenta de nuevo.',
+          ),
+        ),
+      );
+      if (ok) Navigator.of(context).pop(true);
     } catch (e) {
-      if (mounted) setState(() => _aviso = 'No se pudieron restaurar: $e');
+      if (mounted) setState(() => _aviso = 'No se pudieron revisar: $e');
     } finally {
       if (mounted) setState(() => _comprando = false);
-    }
-  }
-
-  Future<void> _gestionarSuscripcion() async {
-    final producto = _planActual;
-    final url = Uri.parse(
-      'https://play.google.com/store/account/subscriptions'
-      '?sku=$producto&package=$kPaqueteAndroid',
-    );
-    final ok = await launchUrl(url, mode: LaunchMode.externalApplication);
-    if (!ok && mounted) {
-      setState(() => _aviso = 'No se pudo abrir Google Play.');
     }
   }
 
@@ -954,27 +920,22 @@ class _PlanesScreenState extends State<PlanesScreen> {
     final total = (datos?['minutos_bolsa_totales'] as num?)?.toDouble() ?? 0;
     final usados = (datos?['minutos_consumidos'] as num?)?.toDouble() ?? 0;
     final restantes = (total - usados).clamp(0.0, total);
-    final vence = formatearFecha(datos?['fecha_vencimiento']?.toString());
-    final renueva = datos?['suscripcion_renueva'];
 
     String detalle;
     if (esFree) {
       final sesiones =
           (datos?['sesiones_free_restantes'] as num?)?.toInt() ?? 0;
-      detalle = 'Te quedan $sesiones de 5 sesiones gratis de 20 minutos.';
+      detalle =
+          'Te quedan $sesiones de $kSesionesFree sesiones gratis de '
+          '$kMinutosSesionFree minutos.';
     } else {
       detalle =
           'Te quedan ${(restantes / 60).toStringAsFixed(1)} de '
-          '${(total / 60).toStringAsFixed(0)} horas.';
-      if (vence.isNotEmpty) {
-        detalle += renueva == false
-            ? '\nCancelado: termina el $vence.'
-            : '\nSe renueva el $vence.';
-      }
+          '${(total / 60).toStringAsFixed(0)} horas compradas.';
     }
 
     return Card(
-      color: Colors.blue.shade50,
+      color: const Color(0xFFEAF7FA),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -982,7 +943,7 @@ class _PlanesScreenState extends State<PlanesScreen> {
           children: [
             const Text(
               'Tu plan actual',
-              style: TextStyle(color: Colors.black54),
+              style: TextStyle(color: Color(0xFF4B6575)),
             ),
             const SizedBox(height: 4),
             Text(
@@ -1009,13 +970,12 @@ class _PlanesScreenState extends State<PlanesScreen> {
     final paquete = _paquetes[plan.id];
     final esActual = plan.id == _planActual;
     final precio = paquete?.storeProduct.priceString ?? plan.precioReferencia;
-    final periodo = plan.anual ? 'año' : 'mes';
 
     return Card(
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
         side: BorderSide(
-          color: esActual ? const Color(0xFF1565C0) : Colors.black12,
+          color: esActual ? kColorTurquesa : kColorBorde,
           width: esActual ? 2 : 1,
         ),
       ),
@@ -1044,26 +1004,19 @@ class _PlanesScreenState extends State<PlanesScreen> {
             ),
             const SizedBox(height: 4),
             Text(
-              '$precio por $periodo',
+              '${plan.horas} horas de copiloto',
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
             ),
             Text(
-              '${plan.horas} horas de copiloto por $periodo'
-              '${plan.anual ? ' (se entregan todas al comprar)' : ''}',
-              style: const TextStyle(color: Colors.black54),
+              '$precio · pago único',
+              style: const TextStyle(color: Color(0xFF4B6575)),
             ),
             const SizedBox(height: 10),
             ElevatedButton(
-              onPressed: (esActual || paquete == null || _comprando)
+              onPressed: (paquete == null || _comprando)
                   ? null
                   : () => _comprar(plan),
-              child: Text(
-                esActual
-                    ? 'Plan actual'
-                    : (paquete == null
-                          ? 'No disponible aún'
-                          : 'Elegir este plan'),
-              ),
+              child: Text(paquete == null ? 'No disponible aún' : 'Comprar'),
             ),
           ],
         ),
@@ -1080,6 +1033,24 @@ class _PlanesScreenState extends State<PlanesScreen> {
         children: [
           _tarjetaPlanActual(),
           const SizedBox(height: 12),
+          Card(
+            child: ListTile(
+              title: const Text(
+                'Free',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: const Text(
+                '$kSesionesFree sesiones de $kMinutosSesionFree minutos cada '
+                'una, gratis.',
+              ),
+              trailing: _planActual == 'free'
+                  ? const Chip(
+                      label: Text('Tu plan'),
+                      visualDensity: VisualDensity.compact,
+                    )
+                  : null,
+            ),
+          ),
           if (_cargando)
             const Padding(
               padding: EdgeInsets.all(24),
@@ -1093,29 +1064,19 @@ class _PlanesScreenState extends State<PlanesScreen> {
           ],
           const SizedBox(height: 12),
           const Text(
-            'Las suscripciones se cobran con tu cuenta de Google Play y se '
-            'renuevan automáticamente al final de cada periodo. Puedes '
-            'cancelarlas cuando quieras en Google Play; el plan sigue activo '
-            'hasta el final del periodo pagado. Las horas que no uses no se '
-            'acumulan para el periodo siguiente.',
-            style: TextStyle(fontSize: 12, color: Colors.black54),
+            'Se paga una sola vez con tu cuenta de Google Play, sin '
+            'renovación automática. Las horas se suman a tu saldo y no '
+            'vencen: se descuentan solo mientras usas el copiloto.',
+            style: TextStyle(fontSize: 12, color: Color(0xFF5A7080)),
           ),
           const SizedBox(height: 8),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [
-              TextButton(
-                onPressed: (_comprando || kRevenueCatGoogleApiKey.isEmpty)
-                    ? null
-                    : _restaurar,
-                child: const Text('Restaurar compras'),
-              ),
-              if (_planActual != 'free' && _planActualEsDeTienda)
-                TextButton(
-                  onPressed: _gestionarSuscripcion,
-                  child: const Text('Gestionar suscripción'),
-                ),
-            ],
+          Center(
+            child: TextButton(
+              onPressed: (_comprando || kRevenueCatGoogleApiKey.isEmpty)
+                  ? null
+                  : _revisarCompras,
+              child: const Text('¿No se sumaron tus horas? Revisar compras'),
+            ),
           ),
         ],
       ),
@@ -1626,12 +1587,6 @@ class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
                   ),
                 ),
           children: [
-            _campo(
-              c.pregunta,
-              etiqueta: 'Pregunta del interlocutor',
-              onChanged: (_) => setState(() {}),
-            ),
-            const SizedBox(height: 10),
             _campo(c.estrategia, etiqueta: 'Estrategia'),
             for (int i = 0; i < item.lineas.length; i++) ...[
               const SizedBox(height: 14),
@@ -1884,9 +1839,8 @@ class _MiCuentaScreenState extends State<MiCuentaScreen> {
         content: Text(
           'Se borrarán para siempre tu cuenta, tu plan, tus minutos y los '
           'documentos guardados en este teléfono. No se puede deshacer.'
-          '${tienePago ? '\n\nImportante: eliminar la cuenta NO cancela tu '
-                    'suscripción de Google Play. Cancélala antes en '
-                    '"Gestionar suscripción" para que no te sigan cobrando.' : ''}',
+          '${tienePago ? '\n\nTambién perderás las horas compradas que aún '
+                    'no usaste.' : ''}',
         ),
         actions: [
           TextButton(
@@ -2023,15 +1977,6 @@ class _MiCuentaScreenState extends State<MiCuentaScreen> {
                   'Ver planes',
                   () => Navigator.of(context).pop('planes'),
                 ),
-                if (_plan != 'free')
-                  _fila(
-                    Icons.credit_card,
-                    'Gestionar suscripción',
-                    () => _abrir(
-                      'https://play.google.com/store/account/subscriptions'
-                      '?sku=$_plan&package=$kPaqueteAndroid',
-                    ),
-                  ),
                 _fila(
                   Icons.privacy_tip_outlined,
                   'Política de privacidad',
@@ -3007,7 +2952,6 @@ class _CopilotScreenState extends State<CopilotScreen> {
     String etiqueta = 'PLAN';
     String detalle = 'Cargando saldo...';
     double progreso = 0;
-    String cifra = '';
 
     if (_planError != null) {
       detalle = _planError!;
@@ -3018,9 +2962,9 @@ class _CopilotScreenState extends State<CopilotScreen> {
       etiqueta = 'PLAN ${nombrePlan(plan).toUpperCase()}';
       if (plan == 'free') {
         final s = (_planData!['sesiones_free_restantes'] as num?)?.toInt() ?? 0;
-        detalle = '$s de 5 sesiones · 20 min c/u';
-        progreso = (s / 5).clamp(0.0, 1.0);
-        cifra = '$s/5';
+        detalle =
+            '$s de $kSesionesFree sesiones · $kMinutosSesionFree min c/u';
+        progreso = (s / kSesionesFree).clamp(0.0, 1.0);
       } else {
         final total =
             (_planData!['minutos_bolsa_totales'] as num?)?.toDouble() ?? 0.0;
@@ -3030,10 +2974,6 @@ class _CopilotScreenState extends State<CopilotScreen> {
         detalle =
             '${(resta / 60).toStringAsFixed(1)} de ${(total / 60).toStringAsFixed(0)} horas';
         progreso = total == 0 ? 0 : (resta / total).clamp(0.0, 1.0);
-        final vence = formatearFecha(
-          _planData!['fecha_vencimiento']?.toString(),
-        );
-        cifra = vence.isEmpty ? '' : 'hasta $vence';
       }
     }
 
@@ -3051,49 +2991,24 @@ class _CopilotScreenState extends State<CopilotScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
-                children: [
-                  Flexible(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFEAF0F3),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Text(
-                        etiqueta,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          color: Color(0xFF4B6575),
-                        ),
-                      ),
-                    ),
+              // Recuadro gris con el plan: ocupa todo el ancho para que
+              // el nombre se vea completo (p. ej. "PLAN SUPER PREMIUM").
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEAF0F3),
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                child: Text(
+                  etiqueta,
+                  softWrap: true,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF4B6575),
                   ),
-                  const Spacer(),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: kColorVerde),
-                    ),
-                    child: const Text(
-                      'Ver planes ›',
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF3F7A0E),
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ),
               const SizedBox(height: 6),
               Text(
@@ -3120,60 +3035,20 @@ class _CopilotScreenState extends State<CopilotScreen> {
                       ),
                     ),
                   ),
-                  if (cifra.isNotEmpty) ...[
-                    const SizedBox(width: 6),
-                    Text(
-                      cifra,
-                      style: const TextStyle(
-                        fontSize: 10,
-                        color: Color(0xFF4B6575),
-                      ),
+                  const SizedBox(width: 8),
+                  const Text(
+                    'Ver planes ›',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF3F7A0E),
                     ),
-                  ],
+                  ),
                 ],
               ),
             ],
           ),
         ),
-      ),
-    );
-  }
-
-  Widget _seccion({
-    required String titulo,
-    Widget? accion,
-    required Widget contenido,
-  }) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 14),
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: kColorBorde),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  titulo,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 0.3,
-                    color: Color(0xFF4B6575),
-                  ),
-                ),
-              ),
-              ?accion,
-            ],
-          ),
-          const SizedBox(height: 10),
-          contenido,
-        ],
       ),
     );
   }
@@ -3303,8 +3178,8 @@ class _CopilotScreenState extends State<CopilotScreen> {
               decoration:
                   _decoracionCampo(
                     pista:
-                        'Coloca el idioma, motivo y otros puntos importantes '
-                        'de la conversación.',
+                        'NOTAS: Coloca el idioma, motivos y otros puntos '
+                        'claves de la conversación',
                   ).copyWith(
                     contentPadding: const EdgeInsets.fromLTRB(14, 12, 60, 12),
                   ),
@@ -3380,41 +3255,88 @@ class _CopilotScreenState extends State<CopilotScreen> {
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(16, 18, 16, 24),
                   children: [
-                    _seccion(
-                      titulo: 'CONTEXTO',
-                      contenido: DropdownButtonFormField<String>(
-                        initialValue: _contextoSeleccionado,
-                        isExpanded: true,
-                        icon: const Icon(
-                          Icons.arrow_drop_down,
-                          color: kColorTurquesa,
-                        ),
-                        decoration: _decoracionCampo(),
-                        items: _contextos
-                            .map(
-                              (c) => DropdownMenuItem(value: c, child: Text(c)),
-                            )
-                            .toList(),
-                        onChanged: (val) {
-                          if (val != null) {
-                            setState(() => _contextoSeleccionado = val);
-                          }
-                        },
+                    // Contexto, documentos y notas en un solo bloque.
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 16),
+                      padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: kColorBorde),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          DropdownButtonFormField<String>(
+                            initialValue: _contextoSeleccionado,
+                            isExpanded: true,
+                            iconSize: 34,
+                            icon: const Icon(
+                              Icons.arrow_drop_down,
+                              color: kColorTurquesa,
+                            ),
+                            decoration: _decoracionCampo().copyWith(
+                              labelText: 'CONTEXTO',
+                              floatingLabelBehavior:
+                                  FloatingLabelBehavior.always,
+                              labelStyle: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.3,
+                                color: Color(0xFF4B6575),
+                              ),
+                              contentPadding: const EdgeInsets.fromLTRB(
+                                14,
+                                14,
+                                6,
+                                10,
+                              ),
+                            ),
+                            items: _contextos
+                                .map(
+                                  (c) => DropdownMenuItem(
+                                    value: c,
+                                    child: Text(c),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (val) {
+                              if (val != null) {
+                                setState(() => _contextoSeleccionado = val);
+                              }
+                            },
+                          ),
+                          const SizedBox(height: 16),
+                          Row(
+                            children: [
+                              const Expanded(
+                                child: Text(
+                                  'DOCUMENTOS',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 0.3,
+                                    color: Color(0xFF4B6575),
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                '${_documentos.length}/$_maxDocsPermitidos',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFF4B6575),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          _buildPanelDocumentos(),
+                          const SizedBox(height: 16),
+                          _campoNotas(),
+                        ],
                       ),
                     ),
-                    _seccion(
-                      titulo: 'DOCUMENTOS',
-                      accion: Text(
-                        '${_documentos.length}/$_maxDocsPermitidos',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFF4B6575),
-                        ),
-                      ),
-                      contenido: _buildPanelDocumentos(),
-                    ),
-                    _seccion(titulo: 'NOTAS', contenido: _campoNotas()),
                     SizedBox(
                       height: 54,
                       child: OutlinedButton.icon(
@@ -3508,7 +3430,7 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
   static const int _silencioParaEnviarMs = 1400;
   static const int _duracionMinimaVozMs = 650;
   static const int _duracionMaximaFragmentoSeg = 39;
-  static const int _duracionMaximaFreeSeg = 1200;
+  static const int _duracionMaximaFreeSeg = kMinutosSesionFree * 60;
 
   AudioRecorder? _recorder;
   StreamSubscription<Amplitude>? _amplitudeSubscription;
