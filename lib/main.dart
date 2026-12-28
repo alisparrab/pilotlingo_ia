@@ -429,7 +429,9 @@ class _LoginScreenState extends State<LoginScreen> {
             const Padding(
               padding: EdgeInsets.symmetric(horizontal: 32),
               child: Text(
-                'Tu copiloto en tiempo real para entrevistas y reuniones en otros idiomas.',
+                'Tu asistente discreto en tiempo real para entrevistas y '
+                'reuniones en otros idiomas. Pilot traduce y sugiere '
+                'respuestas de acuerdo al contexto y tus necesidades.',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 15, color: Color(0xFF4B6575)),
               ),
@@ -1512,33 +1514,95 @@ class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
     Navigator.of(context).pop(_faq);
   }
 
-  Widget _campo(
-    _CampoEnsayo campo, {
-    required String etiqueta,
-    TextStyle? estilo,
-    ValueChanged<String>? onChanged,
-  }) {
+  /// Indicador pequeño mientras se traduce un campo.
+  Widget? _indicadorTraduccion(_CampoEnsayo campo) => campo.traduciendo
+      ? const Padding(
+          padding: EdgeInsets.all(10),
+          child: SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        )
+      : null;
+
+  /// Campo de la estrategia, con su título ESTRATEGIA encima (no dentro
+  /// del borde, para que no se corte).
+  Widget _campoEstrategia(_CampoEnsayo campo) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Padding(
+          padding: EdgeInsets.only(left: 2, bottom: 6),
+          child: Text(
+            'ESTRATEGIA',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.3,
+              color: Color(0xFF4B6575),
+            ),
+          ),
+        ),
+        TextField(
+          controller: campo.control,
+          focusNode: campo.foco,
+          minLines: 1,
+          maxLines: 4,
+          decoration: const InputDecoration(isDense: true),
+        ),
+      ],
+    );
+  }
+
+  /// Una línea del bloque de respuestas: sin borde ni título.
+  Widget _lineaBloque(_CampoEnsayo campo, {required bool espanol}) {
     return TextField(
       controller: campo.control,
       focusNode: campo.foco,
-      onChanged: onChanged,
       minLines: 1,
       maxLines: 4,
-      style: estilo,
+      style: espanol
+          ? const TextStyle(
+              fontSize: 14,
+              color: Color(0xFF5A7080),
+              fontStyle: FontStyle.italic,
+            )
+          : const TextStyle(
+              fontSize: 15.5,
+              fontWeight: FontWeight.w700,
+              color: kColorAzulOscuro,
+            ),
       decoration: InputDecoration(
-        labelText: etiqueta,
         isDense: true,
-        helperText: campo.traduciendo ? 'Traduciendo…' : null,
-        suffixIcon: campo.traduciendo
-            ? const Padding(
-                padding: EdgeInsets.all(12),
-                child: SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              )
-            : null,
+        filled: false,
+        border: InputBorder.none,
+        enabledBorder: InputBorder.none,
+        focusedBorder: InputBorder.none,
+        contentPadding: const EdgeInsets.symmetric(vertical: 4),
+        suffixIcon: _indicadorTraduccion(campo),
+      ),
+    );
+  }
+
+  /// Las respuestas y sus traducciones, juntas en un solo bloque.
+  Widget _bloqueRespuestas(FaqItem item, _CamposPregunta c) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 8, 10, 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FBFC),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFD5E3E9)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (int i = 0; i < item.lineas.length; i++) ...[
+            if (i > 0) const Divider(height: 14, color: Color(0xFFE3ECF0)),
+            _lineaBloque(c.respuestas[i], espanol: false),
+            _lineaBloque(c.espanol[i], espanol: true),
+          ],
+        ],
       ),
     );
   }
@@ -1557,7 +1621,7 @@ class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
         data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
         child: ExpansionTile(
           tilePadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          childrenPadding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
           leading: CircleAvatar(
             radius: 15,
             backgroundColor: kColorTurquesa,
@@ -1587,16 +1651,10 @@ class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
                   ),
                 ),
           children: [
-            _campo(c.estrategia, etiqueta: 'Estrategia'),
-            for (int i = 0; i < item.lineas.length; i++) ...[
+            _campoEstrategia(c.estrategia),
+            if (item.lineas.isNotEmpty) ...[
               const SizedBox(height: 14),
-              _campo(
-                c.respuestas[i],
-                etiqueta: 'Respuesta ${i + 1} ($_idioma)',
-                estilo: const TextStyle(fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 6),
-              _campo(c.espanol[i], etiqueta: 'Traducción ${i + 1} (español)'),
+              _bloqueRespuestas(item, c),
             ],
           ],
         ),
@@ -2080,7 +2138,10 @@ class _CopilotScreenState extends State<CopilotScreen> {
     'Conversación general',
   ];
 
-  String _contextoSeleccionado = 'Conversación general';
+  // null = la persona aún no eligió; se usa "Conversación general".
+  String? _contextoElegido;
+  String get _contextoSeleccionado =>
+      _contextoElegido ?? 'Conversación general';
 
   final _notasController = TextEditingController();
 
@@ -3268,28 +3329,28 @@ class _CopilotScreenState extends State<CopilotScreen> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           DropdownButtonFormField<String>(
-                            initialValue: _contextoSeleccionado,
+                            initialValue: _contextoElegido,
                             isExpanded: true,
-                            iconSize: 34,
+                            iconSize: 44,
+                            hint: const Text(
+                              'ELEGIR CONTEXTO',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.3,
+                                color: Color(0xFF4B6575),
+                              ),
+                            ),
                             icon: const Icon(
                               Icons.arrow_drop_down,
                               color: kColorTurquesa,
                             ),
                             decoration: _decoracionCampo().copyWith(
-                              labelText: 'CONTEXTO',
-                              floatingLabelBehavior:
-                                  FloatingLabelBehavior.always,
-                              labelStyle: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: 0.3,
-                                color: Color(0xFF4B6575),
-                              ),
                               contentPadding: const EdgeInsets.fromLTRB(
                                 14,
-                                14,
                                 6,
-                                10,
+                                4,
+                                6,
                               ),
                             ),
                             items: _contextos
@@ -3302,7 +3363,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
                                 .toList(),
                             onChanged: (val) {
                               if (val != null) {
-                                setState(() => _contextoSeleccionado = val);
+                                setState(() => _contextoElegido = val);
                               }
                             },
                           ),
