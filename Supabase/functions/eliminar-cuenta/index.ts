@@ -33,6 +33,8 @@ function respuesta(cuerpo: unknown, status = 200): Response {
 }
 
 const TABLAS = ["historial_sesiones", "documentos_usuario", "usuarios_planes"]
+// Tablas que pueden no existir todavía (su SQL se ejecuta aparte).
+const TABLAS_OPCIONALES = ["reportes_ia", "compras_horas"]
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -62,6 +64,11 @@ Deno.serve(async (req) => {
       console.error(`[ELIMINAR] ${tabla}: ${errorTabla.message}`)
       return respuesta({ error: "No se pudieron borrar tus datos", codigo: "ERROR_DATOS" }, 500)
     }
+  }
+
+  for (const tabla of TABLAS_OPCIONALES) {
+    const { error: errorTabla } = await supabase.from(tabla).delete().eq("usuario_id", usuarioId)
+    if (errorTabla) console.warn(`[ELIMINAR] ${tabla} (se omite): ${errorTabla.message}`)
   }
 
   // 2. El usuario de Supabase Auth.
