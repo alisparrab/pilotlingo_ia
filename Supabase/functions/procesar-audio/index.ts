@@ -13,11 +13,12 @@ const MAX_CARACTERES_DOCUMENTOS = 1800
 
 // Se pueden cambiar sin editar código con los secretos
 // GEMINI_MODELO_PRINCIPAL y GEMINI_MODELO_SEGUNDO en Supabase.
-// El segundo es de otra familia para que no se sature junto al principal.
+// El principal es el más económico. El segundo es solo de respaldo:
+// entra si el principal falla o tarda en empezar (ver ESPERA_ANTES_DE_RESPALDO).
 const MODELO_PRINCIPAL =
   (Deno.env.get("GEMINI_MODELO_PRINCIPAL") || "").trim() || "gemini-3.1-flash-lite"
 const MODELO_SEGUNDO =
-  (Deno.env.get("GEMINI_MODELO_SEGUNDO") || "").trim() || "gemini-3.6-flash"
+  (Deno.env.get("GEMINI_MODELO_SEGUNDO") || "").trim() || "gemini-3.5-flash-lite"
 
 // Nivel de razonamiento interno ("thinking") de cada modelo. Para una
 // conversación en vivo conviene el mínimo: responde mucho más rápido.
@@ -77,11 +78,14 @@ function motivoFalloGemini(status: number, data: any): string {
 }
 
 // ------------------------------------------------------------------
-// Carrera de dos modelos con respuesta en streaming.
-// Se lanzan los dos a la vez (de familias distintas para que no se
-// saturen juntos). Gana el primero que entrega texto; el otro se cancela.
+// Modelo principal con respaldo, y respuesta en streaming.
+// Primero se lanza solo el principal. El respaldo entra únicamente si el
+// principal da error o no empieza a escribir en ESPERA_ANTES_DE_RESPALDO.
+// Gana el primero que entrega texto; el otro se cancela.
 // ------------------------------------------------------------------
 
+// Si el principal no empezó a escribir en este tiempo, entra el respaldo.
+const ESPERA_ANTES_DE_RESPALDO = 3000
 // Tiempo máximo para que un modelo entregue su primer texto.
 const TIMEOUT_PRIMER_TEXTO = 8000
 // Tiempo máximo para terminar la respuesta completa.
@@ -208,37 +212,65 @@ function lanzarParticipante(
 function iniciarCarrera(apiKey: string, partes: any[]): Carrera {
   const inicio = Date.now()
   const errores: string[] = []
-  const modelos = Array.from(new Set([MODELO_PRINCIPAL, MODELO_SEGUNDO]))
-  const controladores = modelos.map(() => new AbortController())
+  const controladores: AbortController[] = []
 
-  const ganador = (async (): Promise<Participante | null> => {
-    try {
-      const primero = await Promise.any(
-        modelos.map((m, i) =>
-          lanzarParticipante(m, apiKey, partes, controladores[i], inicio, errores)
-        )
-      )
-      controladores.forEach((c) => {
-        if (c !== primero.controlador) c.abort({ ganoOtro: true })
-      })
-      console.log(`[GEMINI PRIMER TEXTO] ${primero.modelo} en ${primero.msPrimerTexto} ms`)
-      return primero
-    } catch {
-      // Los dos fallaron (p. ej. saturación). Un reintento si hay tiempo.
-      if (Date.now() - inicio > 5000) return null
+  const ganador = new Promise<Participante | null>((resolver) => {
+    let terminado = false
+    let pendientes = 0
+    let respaldoLanzado = false
+    let reintentoHecho = false
+
+    const terminar = (r: Participante | null) => {
+      if (terminado) return
+      terminado = true
+      clearTimeout(temporizador)
+      if (r) {
+        controladores.forEach((c) => {
+          if (c !== r.controlador) c.abort({ ganoOtro: true })
+        })
+      }
+      resolver(r)
+    }
+
+    const lanzar = (modelo: string, etiqueta: string) => {
       const controlador = new AbortController()
       controladores.push(controlador)
-      try {
-        const r = await lanzarParticipante(
-          MODELO_PRINCIPAL, apiKey, partes, controlador, inicio, errores
-        )
-        console.log(`[GEMINI PRIMER TEXTO] ${r.modelo} (reintento) en ${r.msPrimerTexto} ms`)
-        return r
-      } catch {
-        return null
-      }
+      pendientes++
+      lanzarParticipante(modelo, apiKey, partes, controlador, inicio, errores).then(
+        (r) => {
+          pendientes--
+          console.log(`[GEMINI PRIMER TEXTO] ${r.modelo}${etiqueta} en ${r.msPrimerTexto} ms`)
+          terminar(r)
+        },
+        () => {
+          pendientes--
+          if (terminado) return
+          // Falló un modelo: entra el respaldo si todavía no entró.
+          if (!respaldoLanzado) return lanzarRespaldo()
+          if (pendientes > 0) return
+          // Los dos fallaron (p. ej. saturación). Un reintento si hay tiempo.
+          if (!reintentoHecho && Date.now() - inicio < 5000) {
+            reintentoHecho = true
+            return lanzar(MODELO_PRINCIPAL, " (reintento)")
+          }
+          terminar(null)
+        }
+      )
     }
-  })()
+
+    const lanzarRespaldo = () => {
+      if (respaldoLanzado || terminado) return
+      respaldoLanzado = true
+      if (MODELO_SEGUNDO === MODELO_PRINCIPAL) {
+        if (pendientes === 0) terminar(null)
+        return
+      }
+      lanzar(MODELO_SEGUNDO, " (respaldo)")
+    }
+
+    const temporizador = setTimeout(lanzarRespaldo, ESPERA_ANTES_DE_RESPALDO)
+    lanzar(MODELO_PRINCIPAL, "")
+  })
 
   return {
     ganador,
