@@ -1656,6 +1656,27 @@ class _EnsayoRapidoScreenState extends State<EnsayoRapidoScreen> {
               const SizedBox(height: 14),
               _bloqueRespuestas(item, c),
             ],
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: () => reportarRespuestaIa(
+                  context,
+                  origen: 'ensayo',
+                  contenido: {
+                    'idioma': _idioma,
+                    'pregunta': item.pregunta,
+                    'estrategia': item.estrategiaEs,
+                    'lineas': item.lineas,
+                  },
+                ),
+                style: TextButton.styleFrom(
+                  foregroundColor: const Color(0xFF5A7080),
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.flag_outlined, size: 16),
+                label: const Text('Reportar', style: TextStyle(fontSize: 12)),
+              ),
+            ),
           ],
         ),
       ),
@@ -1837,6 +1858,179 @@ class BotonPrincipalVerde extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+// ============================================================
+// REPORTAR RESPUESTAS DE LA IA Y AVISO DE AUDIO (reglas de Google Play)
+// ============================================================
+
+const List<String> kMotivosReporte = [
+  'Ofensiva o inapropiada',
+  'Incorrecta o engañosa',
+  'Peligrosa o dañina',
+  'Otro motivo',
+];
+
+/// Abre el formulario para reportar una respuesta de la IA. El reporte se
+/// guarda en la tabla reportes_ia de Supabase sin salir de la app.
+Future<void> reportarRespuestaIa(
+  BuildContext context, {
+  required String origen, // 'en_vivo' o 'ensayo'
+  required Map<String, dynamic> contenido,
+}) async {
+  final usuario = Supabase.instance.client.auth.currentUser;
+  if (usuario == null) return;
+
+  String? motivo;
+  final comentario = TextEditingController();
+  final enviar = await showModalBottomSheet<bool>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.white,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+    ),
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setModal) => Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          18,
+          20,
+          20 + MediaQuery.of(ctx).viewInsets.bottom,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Reportar respuesta de la IA',
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w800,
+                color: kColorAzulOscuro,
+              ),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Cuéntanos qué tiene de malo. Lo revisamos para mejorar.',
+              style: TextStyle(color: Color(0xFF5A7080)),
+            ),
+            const SizedBox(height: 8),
+            for (final m in kMotivosReporte)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                leading: Icon(
+                  motivo == m
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
+                  color: kColorTurquesa,
+                ),
+                title: Text(m),
+                onTap: () => setModal(() => motivo = m),
+              ),
+            const SizedBox(height: 6),
+            TextField(
+              controller: comentario,
+              minLines: 1,
+              maxLines: 3,
+              maxLength: 500,
+              decoration: const InputDecoration(
+                hintText: 'Comentario (opcional)',
+              ),
+            ),
+            const SizedBox(height: 6),
+            ElevatedButton(
+              onPressed: motivo == null
+                  ? null
+                  : () => Navigator.of(ctx).pop(true),
+              child: const Text('Enviar reporte'),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+  final textoComentario = comentario.text.trim();
+  comentario.dispose();
+  if (enviar != true || motivo == null || !context.mounted) return;
+
+  final mensajero = ScaffoldMessenger.of(context);
+  try {
+    await Supabase.instance.client.from('reportes_ia').insert({
+      'usuario_id': usuario.id,
+      'origen': origen,
+      'motivo': motivo,
+      'comentario': textoComentario,
+      'contenido': contenido,
+    });
+    mensajero.showSnackBar(
+      const SnackBar(content: Text('Gracias. Recibimos tu reporte.')),
+    );
+  } catch (e) {
+    debugPrint('[REPORTE] falló: $e');
+    mensajero.showSnackBar(
+      const SnackBar(
+        content: Text('No se pudo enviar el reporte. Intenta de nuevo.'),
+      ),
+    );
+  }
+}
+
+/// Archivo que recuerda que la persona aceptó el aviso de audio.
+Future<File> _archivoAvisoAudio(String usuarioId) async {
+  final base = await getApplicationSupportDirectory();
+  final carpeta = Directory('${base.path}/PilotLingoIA/$usuarioId');
+  if (!await carpeta.exists()) await carpeta.create(recursive: true);
+  return File('${carpeta.path}/aviso_audio_aceptado');
+}
+
+/// Antes de la primera escucha muestra el aviso sobre el audio. Devuelve
+/// true si la persona ya lo había aceptado o lo acepta ahora.
+Future<bool> confirmarAvisoAudio(BuildContext context, String usuarioId) async {
+  try {
+    final archivo = await _archivoAvisoAudio(usuarioId);
+    if (await archivo.exists()) return true;
+    if (!context.mounted) return false;
+
+    final acepta = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Antes de empezar'),
+        content: const SingleChildScrollView(
+          child: Text(
+            'Para darte sugerencias, Pilot Lingo IA graba fragmentos cortos '
+            'de audio mientras escucha y los envía a nuestro servidor y a '
+            'Google Gemini para transcribirlos y generar respuestas. El audio '
+            'no se guarda.\n\n'
+            'Avisa a las demás personas de la conversación que usas un '
+            'asistente y respeta las leyes de tu país sobre grabaciones.\n\n'
+            'Las respuestas las genera una IA y pueden tener errores. Si ves '
+            'una inadecuada, repórtala con el botón "Reportar".',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Ahora no'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Acepto'),
+          ),
+        ],
+      ),
+    );
+    if (acepta == true) {
+      await archivo.writeAsString(DateTime.now().toIso8601String());
+      return true;
+    }
+    return false;
+  } catch (e) {
+    debugPrint('[AVISO AUDIO] $e');
+    return false;
   }
 }
 
@@ -3631,6 +3825,10 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
       return;
     }
 
+    // Aviso obligatorio sobre el audio (solo la primera vez).
+    if (!await confirmarAvisoAudio(context, _userId)) return;
+    if (!mounted) return;
+
     // Registrar el inicio en el servidor antes de abrir el micrófono.
     // Aquí se descuenta la sesión Free o se valida el saldo pagado.
     if (mounted) setState(() => _estado = 'Iniciando sesión...');
@@ -4691,6 +4889,31 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
                           ),
                         ),
                       ],
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton.icon(
+                          onPressed: () => reportarRespuestaIa(
+                            context,
+                            origen: 'en_vivo',
+                            contenido: {
+                              'idioma': _idiomaDetectado,
+                              'resumen': _resumenInterlocutor,
+                              'estrategia': _estrategia,
+                              'lineas': _lineasBilingues,
+                              'respuesta_local': _respuestaLocal,
+                            },
+                          ),
+                          style: TextButton.styleFrom(
+                            foregroundColor: const Color(0xFF9FB1C8),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          icon: const Icon(Icons.flag_outlined, size: 16),
+                          label: const Text(
+                            'Reportar',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ),
