@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -1998,18 +1999,10 @@ Future<bool> confirmarAvisoAudio(BuildContext context, String usuarioId) async {
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
-        title: const Text('Antes de empezar'),
-        content: const SingleChildScrollView(
-          child: Text(
-            'Para darte sugerencias, Pilot Lingo IA graba fragmentos cortos '
-            'de audio mientras escucha y los envía a nuestro servidor y a '
-            'Google Gemini para transcribirlos y generar respuestas. El audio '
-            'no se guarda.\n\n'
-            'Avisa a las demás personas de la conversación que usas un '
-            'asistente y respeta las leyes de tu país sobre grabaciones.\n\n'
-            'Las respuestas las genera una IA y pueden tener errores. Si ves '
-            'una inadecuada, repórtala con el botón "Reportar".',
-          ),
+        title: const Text('Uso del micrófono'),
+        content: const Text(
+          'Pilot Lingo IA graba el audio mientras escucha y lo envía a '
+          'Google Gemini para sugerirte respuestas.',
         ),
         actions: [
           TextButton(
@@ -2025,6 +2018,13 @@ Future<bool> confirmarAvisoAudio(BuildContext context, String usuarioId) async {
     );
     if (acepta == true) {
       await archivo.writeAsString(DateTime.now().toIso8601String());
+      // Google pide solicitar el permiso justo después del aviso.
+      final grabadora = AudioRecorder();
+      try {
+        await grabadora.hasPermission();
+      } finally {
+        await grabadora.dispose();
+      }
       return true;
     }
     return false;
@@ -2962,6 +2962,11 @@ class _CopilotScreenState extends State<CopilotScreen> {
       return;
     }
 
+    // Aviso del micrófono (solo la primera vez) antes de abrir el en vivo.
+    final usuarioId = Supabase.instance.client.auth.currentUser?.id ?? '';
+    if (!await confirmarAvisoAudio(context, usuarioId)) return;
+    if (!mounted) return;
+
     final planActual = (_planData?['plan_actual'] ?? 'free')
         .toString()
         .toLowerCase();
@@ -3679,9 +3684,19 @@ class _FragmentoAudio {
 
 class _LiveCopilotScreenState extends State<LiveCopilotScreen>
     with SingleTickerProviderStateMixin {
-  // Umbrales dBFS: los valores de amplitud de record son negativos.
-  static const double _umbralInicioVozDbfs = -30.0;
-  static const double _umbralContinuidadVozDbfs = -37.0;
+  // Detección de voz adaptable al ruido del lugar (valores en dBFS, que
+  // son negativos). La app mide el ruido de fondo y considera voz solo lo
+  // que lo supera con claridad; la intervención termina cuando el volumen
+  // baja bastante respecto del pico de esa voz, aunque siga el ruido.
+  static const double _margenInicioVozDb = 12.0;
+  static const double _margenContinuidadVozDb = 7.0;
+  static const double _caidaDesdePicoDb = 15.0;
+  static const double _umbralInicioMinimoDbfs = -42.0;
+  static const double _umbralInicioMaximoDbfs = -18.0;
+  double? _ruidoFondoDbfs;
+  double _picoVozDbfs = -160.0;
+  // true cuando la persona tocó "Forzar respuesta".
+  bool _envioForzado = false;
   static const int _silencioParaEnviarMs = 1400;
   static const int _duracionMinimaVozMs = 650;
   static const int _duracionMaximaFragmentoSeg = 39;
@@ -3914,6 +3929,8 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
     _ultimaVoz = null;
     _vozActiva = false;
     _muestrasVoz = 0;
+    _picoVozDbfs = -160.0;
+    _envioForzado = false;
 
     await recorder.start(
       const RecordConfig(
@@ -3943,13 +3960,31 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
 
     final ahora = DateTime.now();
     final nivel = amplitud.current;
+    if (!nivel.isFinite) return;
+
+    // Ruido de fondo: baja rápido hacia los momentos más silenciosos y sube
+    // despacio, así sigue al lugar sin confundir la voz con ruido.
+    final ruidoPrevio = _ruidoFondoDbfs ?? nivel;
+    final ruido = nivel < ruidoPrevio
+        ? ruidoPrevio + (nivel - ruidoPrevio) * 0.3
+        : ruidoPrevio + (nivel - ruidoPrevio) * (_vozActiva ? 0.005 : 0.03);
+    _ruidoFondoDbfs = ruido;
+
+    final umbralInicio = (ruido + _margenInicioVozDb)
+        .clamp(_umbralInicioMinimoDbfs, _umbralInicioMaximoDbfs)
+        .toDouble();
+    final umbralContinuidad = math.max(
+      ruido + _margenContinuidadVozDb,
+      _picoVozDbfs - _caidaDesdePicoDb,
+    );
     final superaUmbral =
-        nivel >=
-        (_vozActiva ? _umbralContinuidadVozDbfs : _umbralInicioVozDbfs);
+        nivel >= (_vozActiva ? umbralContinuidad : umbralInicio);
+    if (_vozActiva && nivel > _picoVozDbfs) _picoVozDbfs = nivel;
 
     if (superaUmbral) {
       _muestrasVoz++;
       if (_muestrasVoz >= 2) {
+        if (!_vozActiva) _picoVozDbfs = nivel;
         _vozActiva = true;
         _inicioVoz ??= ahora;
         _ultimaVoz = ahora;
@@ -3974,6 +4009,13 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
         _duracionMaximaFragmentoSeg) {
       _solicitarRotacion();
     }
+  }
+
+  // Botón "Forzar respuesta": envía ya lo escuchado sin esperar el silencio.
+  void _forzarRespuesta() {
+    if (!_escuchando || _rotandoFragmento) return;
+    _envioForzado = true;
+    _solicitarRotacion();
   }
 
   void _solicitarRotacion() {
@@ -4003,10 +4045,11 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
           ? 0
           : ultimaVoz.difference(inicioVoz).inMilliseconds;
       final contieneVoz =
-          _vozActiva &&
-          inicioVoz != null &&
-          duracionVozMs >= _duracionMinimaVozMs &&
-          duracionMs >= _duracionMinimaVozMs;
+          (_envioForzado && duracionMs >= _duracionMinimaVozMs) ||
+          (_vozActiva &&
+              inicioVoz != null &&
+              duracionVozMs >= _duracionMinimaVozMs &&
+              duracionMs >= _duracionMinimaVozMs);
 
       if (ruta != null && contieneVoz && await File(ruta).exists()) {
         _colaAudio.add(
@@ -4808,6 +4851,33 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
                     ),
                   ),
                 ),
+              if (_escuchando) ...[
+                const SizedBox(height: 10),
+                Center(
+                  child: OutlinedButton(
+                    onPressed: _rotandoFragmento ? null : _forzarRespuesta,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white60,
+                      side: const BorderSide(color: Colors.white30),
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 18),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                    child: const Text(
+                      'FORZAR RESPUESTA',
+                      style: TextStyle(fontSize: 12, letterSpacing: 0.5),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Respuesta automática activa. Solo para apuros',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.white38, fontSize: 11),
+                ),
+              ],
               const SizedBox(height: 14),
               _indicadorEstado(),
               const SizedBox(height: 14),
@@ -4917,12 +4987,6 @@ class _LiveCopilotScreenState extends State<LiveCopilotScreen>
                     ],
                   ),
                 ),
-              const SizedBox(height: 8),
-              const Text(
-                'La escucha continúa mientras Gemini procesa los fragmentos. Cada corte técnico es de hasta 39 segundos; el final de una intervención se detecta por una pausa.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white54, fontSize: 11),
-              ),
             ],
           ),
         ),
