@@ -153,6 +153,10 @@ type Carrera = {
   ganador: Promise<Participante | null>
   errores: string[]
   cancelar: () => void
+  // true si la app cerró la conexión: ya no hay a quién responder.
+  cancelada: () => boolean
+  // Suma un modelo de rescate para que cancelar() también lo detenga.
+  registrar: (controlador: AbortController) => void
   inicio: number
 }
 
@@ -213,6 +217,7 @@ function iniciarCarrera(apiKey: string, partes: any[]): Carrera {
   const inicio = Date.now()
   const errores: string[] = []
   const controladores: AbortController[] = []
+  let cancelada = false
 
   const ganador = new Promise<Participante | null>((resolver) => {
     let terminado = false
@@ -245,6 +250,8 @@ function iniciarCarrera(apiKey: string, partes: any[]): Carrera {
         () => {
           pendientes--
           if (terminado) return
+          // La app cerró la conexión: no se gasta en el respaldo.
+          if (cancelada) return terminar(null)
           // Falló un modelo: entra el respaldo si todavía no entró.
           if (!respaldoLanzado) return lanzarRespaldo()
           if (pendientes > 0) return
@@ -276,7 +283,12 @@ function iniciarCarrera(apiKey: string, partes: any[]): Carrera {
     ganador,
     errores,
     inicio,
-    cancelar: () => controladores.forEach((c) => c.abort({ ganoOtro: true }))
+    cancelar: () => {
+      cancelada = true
+      controladores.forEach((c) => c.abort({ ganoOtro: true }))
+    },
+    cancelada: () => cancelada,
+    registrar: (controlador) => { controladores.push(controlador) }
   }
 }
 
@@ -305,6 +317,87 @@ async function completarRespuesta(
   }
   console.log(`[GEMINI OK] ${participante.modelo} completo en ${Date.now() - inicio} ms`)
   return acumulado
+}
+
+// Pasado este tiempo desde el corte, ya no se lanza otro intento.
+const LIMITE_PARA_OTRO_RESCATE = 10000
+
+// Completa la respuesta del ganador. Si Gemini se corta a mitad (p. ej. 503
+// por saturación) o deja el JSON incompleto, responde otro modelo a la misma
+// intervención; si también falla, se intenta una vez más con el primero.
+// Devuelve null si nadie pudo completarla o si la app cerró la conexión.
+async function completarConRescate(
+  carrera: Carrera,
+  ganador: Participante,
+  apiKey: string,
+  partes: any[],
+  onTexto: (acumulado: string) => void,
+  // Se llama antes de cada rescate.
+  alRescatar: () => void = () => {},
+  // Permite descartar un rescate que no encaja con lo ya mostrado.
+  aceptarRescate: (json: any) => boolean = () => true
+): Promise<{ json: any; modelo: string } | null> {
+  let parcial = ""
+  const leer = async (participante: Participante, inicio: number) => {
+    const texto = await completarRespuesta(participante, inicio, (acumulado) => {
+      parcial = acumulado
+      onTexto(acumulado)
+    })
+    try {
+      return normalizarRespuesta(JSON.parse(texto))
+    } catch {
+      throw new Error("JSON incompleto o inválido")
+    }
+  }
+  const anotarCorte = (modelo: string, error: unknown) => {
+    const motivo = error instanceof Error ? error.message : String(error)
+    console.warn(`[GEMINI CORTE] ${modelo} se cortó a mitad: ${motivo}`)
+    carrera.errores.push(`${modelo}: ${motivo}`)
+  }
+
+  try {
+    return { json: await leer(ganador, carrera.inicio), modelo: ganador.modelo }
+  } catch (error) {
+    if (carrera.cancelada()) return null
+    anotarCorte(ganador.modelo, error)
+  }
+
+  // Si las 3 frases ya habían llegado, la respuesta sirve tal como está.
+  const rescatada = armarRespuestaParcial(parcial)
+  if (rescatada) {
+    console.log(`[GEMINI RESCATE] ${ganador.modelo}: ya estaban las 3 frases`)
+    return { json: rescatada, modelo: ganador.modelo }
+  }
+
+  const otro = ganador.modelo === MODELO_PRINCIPAL ? MODELO_SEGUNDO : MODELO_PRINCIPAL
+  const inicioRescate = Date.now()
+  for (const modelo of [otro, ganador.modelo]) {
+    if (Date.now() - inicioRescate > LIMITE_PARA_OTRO_RESCATE) break
+    alRescatar()
+    const inicio = Date.now()
+    const controlador = new AbortController()
+    carrera.registrar(controlador)
+    let participante: Participante
+    try {
+      participante = await lanzarParticipante(
+        modelo, apiKey, partes, controlador, inicio, carrera.errores
+      )
+    } catch {
+      // lanzarParticipante ya dejó el motivo en los registros.
+      if (carrera.cancelada()) return null
+      continue
+    }
+    try {
+      const json = await leer(participante, inicio)
+      if (!aceptarRescate(json)) throw new Error("No coincide con lo ya mostrado")
+      console.log(`[GEMINI RESCATE] ${modelo} respondió en ${Date.now() - inicioRescate} ms extra`)
+      return { json, modelo }
+    } catch (error) {
+      if (carrera.cancelada()) return null
+      anotarCorte(modelo, error)
+    }
+  }
+  return null
 }
 
 // ------------------------------------------------------------------
@@ -365,6 +458,25 @@ function leerLineasCompletas(
     } else if (c === "]" && profundidad === 0) break
   }
   return resultado
+}
+
+// Arma la respuesta con un texto cortado, solo si ya trae todo lo que se
+// muestra: resumen, estrategia y las 3 frases.
+function armarRespuestaParcial(texto: string): any | null {
+  if (!/"es_accionable"\s*:\s*true/.test(texto)) return null
+  const resumen = leerCampoTexto(texto, "resumen_interlocutor_es")
+  const estrategia = leerCampoTexto(texto, "estrategia_es")
+  const lineas = leerLineasCompletas(texto)
+  if (!resumen || !estrategia || lineas.length < 3) return null
+  return {
+    es_accionable: true,
+    habla_usuario: false,
+    idioma_detectado: leerCampoTexto(texto, "idioma_detectado") ?? "",
+    transcripcion_interlocutor: leerCampoTexto(texto, "transcripcion_interlocutor") ?? "",
+    resumen_interlocutor_es: resumen,
+    estrategia_es: estrategia,
+    respuesta_bilingue_lineas: lineas.slice(0, 3)
+  }
 }
 
 function normalizarRespuesta(respuestaJson: any): any {
@@ -1026,8 +1138,10 @@ IMPORTANTE:
       const codificador = new TextEncoder()
       const flujo = new ReadableStream<Uint8Array>({
         async start(controlador) {
-          const enviar = (evento: unknown) =>
+          const enviar = (evento: unknown) => {
+            if (carreraActual.cancelada()) return
             controlador.enqueue(codificador.encode(JSON.stringify(evento) + "\n"))
+          }
           try {
             const ganador = await carreraActual.ganador
             if (!ganador) {
@@ -1044,7 +1158,10 @@ IMPORTANTE:
             let resumenEnviado = false
             let estrategiaEnviada = false
             let lineasEnviadas = 0
-            const texto = await completarRespuesta(ganador, carreraActual.inicio, (acumulado) => {
+            // Si ya se mostró alguna frase antes de un corte, las del rescate
+            // no se mezclan con ella: llegan todas juntas en el evento final.
+            let retenerLineas = false
+            const resultado = await completarConRescate(carreraActual, ganador, geminiApiKey, partesGemini, (acumulado) => {
               if (!idiomaEnviado) {
                 const idioma = leerCampoTexto(acumulado, "idioma_detectado")
                 if (idioma) {
@@ -1077,23 +1194,41 @@ IMPORTANTE:
                   enviar({ tipo: "estrategia", estrategia_es: estrategia })
                 }
               }
+              if (retenerLineas) return
               const lineas = leerLineasCompletas(acumulado)
               while (lineasEnviadas < lineas.length) {
                 enviar({ tipo: "linea", indice: lineasEnviadas, ...lineas[lineasEnviadas] })
                 lineasEnviadas++
               }
-            })
-            let respuestaJson: any
-            try {
-              respuestaJson = normalizarRespuesta(JSON.parse(texto))
-            } catch {
-              enviar({ tipo: "error", error: "Gemini devolvió un JSON inválido", codigo: "JSON_GEMINI_INVALIDO" })
+            }, () => {
+              retenerLineas = lineasEnviadas > 0
+              // La app ignora este evento; solo evita que agote su espera.
+              enviar({ tipo: "rescate" })
+            }, (json) =>
+              // Con algo ya en pantalla, el rescate debe traer una respuesta.
+              json?.es_accionable === true ||
+              !(resumenEnviado || estrategiaEnviada || lineasEnviadas > 0)
+            )
+            if (!resultado) {
+              if (carreraActual.cancelada()) {
+                // Normal con una respuesta rápida local o al salir de la pantalla.
+                console.log("[CONEXIÓN CERRADA] La app dejó de esperar esta respuesta")
+                return
+              }
+              console.error("[ERROR STREAM] Ningún modelo completó la respuesta:", carreraActual.errores.join(" | "))
+              enviar({
+                tipo: "error",
+                error: "Se cortó la respuesta de Gemini",
+                codigo: "STREAM_INTERRUMPIDO",
+                detalle: carreraActual.errores
+              })
               return
             }
+            const respuestaJson = resultado.json
             respuestaJson.segundos_sesion = segundosSesion
-            respuestaJson.modelo = ganador.modelo
+            respuestaJson.modelo = resultado.modelo
             console.log(
-              "[FINALIZADO] Modelo:", ganador.modelo,
+              "[FINALIZADO] Modelo:", resultado.modelo,
               "Idioma:", respuestaJson.idioma_detectado ?? "No identificado"
             )
             enviar({ tipo: "final", ...respuestaJson })
@@ -1101,7 +1236,8 @@ IMPORTANTE:
             console.error("[ERROR STREAM]", error instanceof Error ? error.message : String(error))
             enviar({ tipo: "error", error: "Se cortó la respuesta de Gemini", codigo: "STREAM_INTERRUMPIDO" })
           } finally {
-            controlador.close()
+            // Si la app ya cerró la conexión, el flujo está cerrado.
+            if (!carreraActual.cancelada()) controlador.close()
           }
         },
         cancel() {
@@ -1134,22 +1270,26 @@ IMPORTANTE:
 
     etapa = "Extracción de respuesta"
 
-    const respuestaTexto = await completarRespuesta(ganador, carreraActual.inicio, () => {})
+    const resultado = await completarConRescate(
+      carreraActual, ganador, geminiApiKey, partesGemini, () => {}
+    )
 
-    let respuestaJson: any
-
-    try {
-      respuestaJson = normalizarRespuesta(JSON.parse(respuestaTexto))
-    } catch {
+    if (!resultado) {
       return responderJson(
-        { error: "Gemini devolvió un JSON inválido", codigo: "JSON_GEMINI_INVALIDO" },
+        {
+          error: "Se cortó la respuesta de Gemini",
+          codigo: "STREAM_INTERRUMPIDO",
+          detalle: carreraActual.errores
+        },
         502
       )
     }
 
+    const respuestaJson = resultado.json
+
     console.log(
       "[FINALIZADO] Procesamiento exitoso. Modelo:",
-      ganador.modelo,
+      resultado.modelo,
       "Idioma:",
       respuestaJson.idioma_detectado ?? "No identificado"
     )
@@ -1160,7 +1300,7 @@ IMPORTANTE:
       headers: {
         ...corsHeaders,
         "Content-Type": "application/json",
-        "X-LingoPilot-Model": ganador.modelo
+        "X-LingoPilot-Model": resultado.modelo
       }
     })
   } catch (error) {
