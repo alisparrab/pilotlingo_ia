@@ -19,6 +19,8 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:xml/xml.dart';
 
+import 'reparto_documentos.dart';
+
 const String kSupabaseUrl = 'https://igjpfyvkveljaqqldwii.supabase.co';
 
 const String kSupabasePublishableKey =
@@ -44,7 +46,11 @@ const String kUrlPoliticaPrivacidad =
 const String kUrlEliminarCuenta =
     'https://alisparrab.github.io/pilotlingo_ia/eliminar-cuenta.html';
 
-const int kMaxCaracteresDocumentos = 1800;
+// Texto de documentos que se envía en cada consulta. Los límites de los
+// planes de pago están en lib/reparto_documentos.dart.
+const int kMaxCaracteresDocumentos = 1800; // plan Free
+const int kMaxDocsPago = 5;
+const int kMaxDocsFree = 1;
 const int kMaxMbFree = 5;
 const int kMaxMbPago = 15;
 
@@ -1257,6 +1263,24 @@ solicitarPreguntasFrecuentes({
   );
 }
 
+/// Pide al servidor el resumen de un documento largo. null si falla.
+Future<String?> solicitarResumenDocumento({
+  required String nombre,
+  required String texto,
+  required int limite,
+}) async {
+  final data = await llamarAccionCopiloto({
+    'accion': 'resumir_documento',
+    'nombre_documento': nombre,
+    'texto': texto.length > kMaxCaracteresAResumir
+        ? texto.substring(0, kMaxCaracteresAResumir)
+        : texto,
+    'max_caracteres': limite,
+  }, espera: const Duration(seconds: 55));
+  final resumen = (data?['resumen'] ?? '').toString().trim();
+  return resumen.isEmpty ? null : resumen;
+}
+
 // ------------------------------------------------------------
 // ENSAYO RÁPIDO: ver y editar las preguntas antes de empezar
 // ------------------------------------------------------------
@@ -2280,6 +2304,10 @@ class DocumentoLocal {
   final int bytes;
   bool activo;
 
+  // Resumen hecho con IA (planes de pago) y el límite con que se pidió.
+  String? resumen;
+  int resumenLimite;
+
   DocumentoLocal({
     required this.id,
     required this.nombre,
@@ -2287,6 +2315,8 @@ class DocumentoLocal {
     required this.texto,
     required this.bytes,
     this.activo = true,
+    this.resumen,
+    this.resumenLimite = 0,
   });
 
   Map<String, dynamic> toJson() {
@@ -2297,6 +2327,8 @@ class DocumentoLocal {
       'texto': texto,
       'bytes': bytes,
       'activo': activo,
+      if (resumen != null) 'resumen': resumen,
+      if (resumen != null) 'resumenLimite': resumenLimite,
     };
   }
 
@@ -2308,6 +2340,8 @@ class DocumentoLocal {
       texto: json['texto'].toString(),
       bytes: (json['bytes'] as num?)?.toInt() ?? 0,
       activo: json['activo'] == true,
+      resumen: json['resumen'] as String?,
+      resumenLimite: (json['resumenLimite'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -2355,6 +2389,10 @@ class _CopilotScreenState extends State<CopilotScreen> {
   String? _faqFirma;
   bool _preparandoFaq = false;
 
+  // true mientras se resumen los documentos largos.
+  bool _preparandoDocumentos = false;
+  bool get _preparando => _preparandoFaq || _preparandoDocumentos;
+
   // ----------------------------------------------------------
   // INICIALIZACIÓN
   // ----------------------------------------------------------
@@ -2379,7 +2417,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
   bool get _esPlanPago =>
       (_planData?['plan_actual'] ?? 'free').toString().toLowerCase() != 'free';
 
-  int get _maxDocsPermitidos => _esPlanPago ? 5 : 1;
+  int get _maxDocsPermitidos => _esPlanPago ? kMaxDocsPago : kMaxDocsFree;
 
   int get _maxBytesDocumento =>
       (_esPlanPago ? kMaxMbPago : kMaxMbFree) * 1024 * 1024;
@@ -2569,7 +2607,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
 
     if (_documentos.length >= _maxDocsPermitidos) {
       _mostrarMensaje(
-        _esPlanPago ? 'Tu plan permite conservar hasta 5 documentos.' : 'El plan Free permite conservar 1 documento. Elimina el actual para agregar otro.',
+        _esPlanPago ? 'Tu plan permite conservar hasta $kMaxDocsPago documentos.' : 'El plan Free permite conservar 1 documento. Elimina el actual para agregar otro.',
       );
       return;
     }
@@ -2727,9 +2765,94 @@ class _CopilotScreenState extends State<CopilotScreen> {
   // COMPACTACIÓN LOCAL DE DOCUMENTOS
   // ----------------------------------------------------------
 
+  /// Texto de los documentos activos que se envía en cada consulta.
   String _construirDocumentosContexto() {
     final activos = _documentos.where((d) => d.activo).toList();
+    if (!_esPlanPago) {
+      return _recortarPorLineas(activos, kMaxCaracteresDocumentos);
+    }
 
+    // Planes de pago: cada documento tiene su propio espacio y va completo,
+    // resumido o, si el resumen no se pudo hacer, recortado.
+    final espacios = _espaciosDe(activos);
+    return [
+      for (var i = 0; i < activos.length; i++)
+        if (_textoListo(activos[i], espacios[i]) case final texto?)
+          '${encabezadoDocumento(activos[i].nombre)}$texto'
+        else
+          _recortarPorLineas([activos[i]], espacios[i]),
+    ].join('\n\n');
+  }
+
+  List<int> _espaciosDe(List<DocumentoLocal> documentos) =>
+      repartirEspacio([for (final d in documentos) d.texto.length]);
+
+  /// El texto completo si cabe, o su resumen si sirve para ese espacio.
+  /// null si hay que resumirlo.
+  String? _textoListo(DocumentoLocal documento, int espacio) {
+    if (documento.texto.length <= espacio) return documento.texto;
+    return resumenSirve(documento.resumen, documento.resumenLimite, espacio)
+        ? documento.resumen
+        : null;
+  }
+
+  /// Resume una sola vez los documentos largos (planes de pago) y guarda el
+  /// resumen en el teléfono. Si algo falla, se sigue con el texto recortado.
+  Future<void> _prepararDocumentos() async {
+    if (!_esPlanPago || _preparandoDocumentos) return;
+
+    final activos = _documentos.where((d) => d.activo).toList();
+    final espacios = _espaciosDe(activos);
+    final pendientes = [
+      for (var i = 0; i < activos.length; i++)
+        if (_textoListo(activos[i], espacios[i]) == null)
+          (documento: activos[i], espacio: espacios[i]),
+    ];
+    if (pendientes.isEmpty) return;
+
+    FocusScope.of(context).unfocus();
+    setState(() => _preparandoDocumentos = true);
+
+    final resultados = await Future.wait([
+      for (final p in pendientes)
+        solicitarResumenDocumento(
+          nombre: p.documento.nombre,
+          texto: p.documento.texto,
+          limite: p.espacio,
+        ),
+    ]);
+
+    var fallidos = 0;
+    for (var i = 0; i < pendientes.length; i++) {
+      final resumen = resultados[i];
+      if (resumen == null) {
+        fallidos++;
+        continue;
+      }
+      pendientes[i].documento
+        ..resumen = resumen
+        ..resumenLimite = pendientes[i].espacio;
+    }
+
+    if (!mounted) return;
+    setState(() => _preparandoDocumentos = false);
+    if (fallidos > 0) {
+      _mostrarMensaje(
+        '${fallidos == 1 ? 'No se pudo resumir un documento' : 'No se pudieron resumir $fallidos documentos'}. '
+        'Por ahora se usará una parte de su texto.',
+      );
+    }
+    if (fallidos < pendientes.length) {
+      try {
+        await _guardarIndiceDocumentos();
+      } catch (e) {
+        debugPrint('No se pudo guardar el resumen: $e');
+      }
+    }
+  }
+
+  /// Elige las líneas más útiles (títulos, viñetas e inicio) hasta el límite.
+  String _recortarPorLineas(List<DocumentoLocal> activos, int limite) {
     if (activos.isEmpty) return '';
 
     final candidatos = <Map<String, dynamic>>[];
@@ -2808,7 +2931,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
       final bloque = '[$nombre] $texto';
       final costo = bloque.length + (seleccionados.isEmpty ? 0 : 1);
 
-      if (caracteresUsados + costo <= kMaxCaracteresDocumentos) {
+      if (caracteresUsados + costo <= limite) {
         seleccionados.add(candidato);
         caracteresUsados += costo;
         continue;
@@ -2817,7 +2940,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
       // Aprovechar el espacio restante con un truncamiento
       // que procure terminar en una palabra completa.
       final disponible =
-          kMaxCaracteresDocumentos -
+          limite -
           caracteresUsados -
           (seleccionados.isEmpty ? 0 : 1);
 
@@ -2857,11 +2980,11 @@ class _CopilotScreenState extends State<CopilotScreen> {
         })
         .join('\n');
 
-    if (resultado.length <= kMaxCaracteresDocumentos) {
+    if (resultado.length <= limite) {
       return resultado;
     }
 
-    return resultado.substring(0, kMaxCaracteresDocumentos);
+    return resultado.substring(0, limite);
   }
 
   // ----------------------------------------------------------
@@ -2971,6 +3094,10 @@ class _CopilotScreenState extends State<CopilotScreen> {
         .toString()
         .toLowerCase();
 
+    // _prepararFaq ya prepara los documentos cuando hace falta llamarla.
+    if (_faqAlDia) await _prepararDocumentos();
+    if (!mounted) return;
+
     // Si no se tocó "enviar" ni "Ensayo rápido", las preguntas
     // frecuentes se preparan ahora. Si fallan, se sigue sin ellas.
     if (!_faqAlDia) {
@@ -3069,15 +3196,22 @@ class _CopilotScreenState extends State<CopilotScreen> {
   // ----------------------------------------------------------
 
   // Identifica con qué contexto, notas y documentos se prepararon.
-  String _firmaActual() =>
-      '$_contextoSeleccionado\u0001${_notasController.text.trim()}'
-      '\u0001${_construirDocumentosContexto()}';
+  // De los documentos basta su id: el texto de cada uno nunca cambia.
+  String _firmaActual() => [
+    _contextoSeleccionado,
+    _notasController.text.trim(),
+    _esPlanPago,
+    for (final d in _documentos)
+      if (d.activo) d.id,
+  ].join('\u0001');
 
   bool get _faqAlDia => _faq.isNotEmpty && _faqFirma == _firmaActual();
 
   Future<bool> _prepararFaq({bool avisar = true}) async {
-    if (_preparandoFaq) return false;
+    if (_preparando) return false;
     FocusScope.of(context).unfocus();
+    await _prepararDocumentos();
+    if (!mounted) return false;
     setState(() => _preparandoFaq = true);
 
     final firma = _firmaActual();
@@ -3109,6 +3243,8 @@ class _CopilotScreenState extends State<CopilotScreen> {
   }
 
   Future<void> _abrirEnsayoRapido() async {
+    if (_faqAlDia) await _prepararDocumentos();
+    if (!mounted) return;
     if (!_faqAlDia) {
       final ok = await _prepararFaq(avisar: false);
       if (!ok) {
@@ -3353,9 +3489,12 @@ class _CopilotScreenState extends State<CopilotScreen> {
                 Checkbox(
                   value: documento.activo,
                   activeColor: kColorTurquesa,
-                  onChanged: (valor) {
-                    _cambiarEstadoDocumento(documento, valor ?? false);
-                  },
+                  onChanged: _preparando
+                      ? null
+                      : (valor) => _cambiarEstadoDocumento(
+                          documento,
+                          valor ?? false,
+                        ),
                 ),
                 Expanded(
                   child: Column(
@@ -3391,13 +3530,15 @@ class _CopilotScreenState extends State<CopilotScreen> {
                     Icons.delete_outline,
                     color: Color(0xFFC0392B),
                   ),
-                  onPressed: () => _eliminarDocumento(documento),
+                  onPressed: _preparando
+                      ? null
+                      : () => _eliminarDocumento(documento),
                 ),
               ],
             ),
           ),
         OutlinedButton(
-          onPressed: (_loadingDocumentos || _loadingPlan)
+          onPressed: (_loadingDocumentos || _loadingPlan || _preparando)
               ? null
               : _adjuntarDocumentoLocal,
           style: OutlinedButton.styleFrom(
@@ -3413,10 +3554,24 @@ class _CopilotScreenState extends State<CopilotScreen> {
             style: TextStyle(fontWeight: FontWeight.w700),
           ),
         ),
+        if (_preparandoDocumentos) ...[
+          const SizedBox(height: 8),
+          const LinearProgressIndicator(),
+          const SizedBox(height: 6),
+          const Text(
+            'Resumiendo tus documentos… Solo se hace una vez.',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: kColorTurquesaTexto,
+            ),
+          ),
+        ],
         const SizedBox(height: 6),
         Text(
           'TXT, MD, PDF o DOCX · máximo ${_esPlanPago ? 15 : 5} MB. '
-          'Se guardan solo en tu teléfono.',
+          'Se guardan solo en tu teléfono.'
+          '${_esPlanPago ? ' Los largos se resumen con IA antes de empezar.' : ''}',
           style: const TextStyle(fontSize: 11.5, color: Color(0xFF5A7080)),
         ),
       ],
@@ -3452,12 +3607,12 @@ class _CopilotScreenState extends State<CopilotScreen> {
                 shape: const CircleBorder(),
                 child: InkWell(
                   customBorder: const CircleBorder(),
-                  onTap: _preparandoFaq ? null : () => _prepararFaq(),
+                  onTap: _preparando ? null : () => _prepararFaq(),
                   child: SizedBox(
                     width: 44,
                     height: 44,
                     child: Center(
-                      child: _preparandoFaq
+                      child: _preparando
                           ? const SizedBox(
                               width: 18,
                               height: 18,
@@ -3600,7 +3755,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
                     SizedBox(
                       height: 54,
                       child: OutlinedButton.icon(
-                        onPressed: (cargando || _preparandoFaq)
+                        onPressed: (cargando || _preparando)
                             ? null
                             : _abrirEnsayoRapido,
                         icon: const Icon(Icons.mic_none),
@@ -3628,7 +3783,7 @@ class _CopilotScreenState extends State<CopilotScreen> {
                     BotonPrincipalVerde(
                       texto: 'Abrir copiloto en vivo',
                       icono: Icons.headset_mic_outlined,
-                      onPressed: (cargando || _preparandoFaq)
+                      onPressed: (cargando || _preparando)
                           ? null
                           : _abrirCopilotoEnVivo,
                     ),
